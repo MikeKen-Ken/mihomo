@@ -48,7 +48,6 @@ func (h *healthMonitor) recordExchange(domain string, success bool) {
 	now := time.Now()
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
 
 	if success {
 		// 任一成功即清零，确保「连续失败」语义；只要 DNS 整体可用就不会误触发
@@ -57,12 +56,14 @@ func (h *healthMonitor) recordExchange(domain string, success bool) {
 		}
 		h.lastHealAt = time.Time{}
 		clear(h.domains)
+		h.mu.Unlock()
 		networkrecovery.MarkHealthy()
 		return
 	}
 
 	// 软恢复后的静默期内不计失败，给连接重建留出时间
 	if now.Before(h.quietUntil) {
+		h.mu.Unlock()
 		return
 	}
 
@@ -95,25 +96,23 @@ func (h *healthMonitor) recordExchange(domain string, success bool) {
 		h.failures = h.failures[len(h.failures)-healFailureThreshold:]
 	}
 	if len(h.failures) < healFailureThreshold || len(h.domains) < 3 {
+		h.mu.Unlock()
 		return
 	}
 
 	// 达到阈值，触发恢复并清空窗口
 	h.failures = h.failures[:0]
 	clear(h.domains)
-	h.trigger(now)
-}
+	escalate := !h.lastHealAt.IsZero() && now.Sub(h.lastHealAt) < healRetryWindow
+	h.lastHealAt = now
+	h.quietUntil = now.Add(healGracePeriod)
+	h.mu.Unlock()
 
-// trigger 必须在持有锁时调用。
-func (h *healthMonitor) trigger(now time.Time) {
-	if !h.lastHealAt.IsZero() && now.Sub(h.lastHealAt) < healRetryWindow {
+	if escalate {
 		log.Warnln("[DNS] Resolution failures continued after automatic recovery; escalating network recovery")
 	} else {
 		log.Warnln("[DNS] Consecutive resolution failures detected; clearing cache and resetting upstream connections")
 	}
-
-	h.lastHealAt = now
-	h.quietUntil = now.Add(healGracePeriod)
 	networkrecovery.Recover(networkrecovery.Request{
 		Kind:   networkrecovery.KindDNSFailure,
 		Reason: "consecutive upstream DNS failures",

@@ -43,15 +43,38 @@ type HealthCheck struct {
 	timeout        time.Duration
 }
 
+func (hc *HealthCheck) getInterval() time.Duration {
+	hc.mu.Lock()
+	interval := hc.interval
+	hc.mu.Unlock()
+	return interval
+}
+
+func (hc *HealthCheck) snapshotProxies() []C.Proxy {
+	hc.mu.Lock()
+	proxies := append([]C.Proxy(nil), hc.proxies...)
+	hc.mu.Unlock()
+	return proxies
+}
+
 func (hc *HealthCheck) process() {
-	ticker := time.NewTicker(hc.interval)
+	interval := hc.getInterval()
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
 	go hc.check()
 	for {
 		select {
 		case <-ticker.C:
 			lastTouch := hc.lastTouch.Load()
 			since := time.Since(lastTouch)
-			if !hc.lazy || since < hc.interval {
+			curInterval := hc.getInterval()
+			if curInterval > 0 && curInterval != interval {
+				interval = curInterval
+				ticker.Reset(interval)
+			}
+			if !hc.lazy || since < interval {
 				hc.check()
 			} else {
 				log.Infoln("[%s] 跳过本次健康检测（lazy 模式）", hc.name)
@@ -64,7 +87,9 @@ func (hc *HealthCheck) process() {
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+	hc.mu.Lock()
 	hc.proxies = proxies
+	hc.mu.Unlock()
 }
 
 func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
@@ -135,7 +160,7 @@ func splitAndAddFiltersToExtra(filter string, option *extraOption) {
 }
 
 func (hc *HealthCheck) auto() bool {
-	return hc.interval != 0
+	return hc.getInterval() != 0
 }
 
 func (hc *HealthCheck) touch() {
@@ -147,7 +172,7 @@ func (hc *HealthCheck) check() {
 }
 
 func (hc *HealthCheck) checkURLUntilHealthy(url string, expectedStatus utils.IntRanges[uint16], targetNames map[string]struct{}) bool {
-	if len(hc.proxies) == 0 {
+	if len(hc.snapshotProxies()) == 0 {
 		return false
 	}
 	defer hc.notifyHealthCheckCallbacks()
@@ -161,7 +186,7 @@ func (hc *HealthCheck) checkURLUntilHealthy(url string, expectedStatus utils.Int
 }
 
 func (hc *HealthCheck) checkAll() {
-	if len(hc.proxies) == 0 {
+	if len(hc.snapshotProxies()) == 0 {
 		return
 	}
 	defer hc.notifyHealthCheckCallbacks()
@@ -173,10 +198,18 @@ func (hc *HealthCheck) checkAll() {
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
 		hc.execute(hc.url, id, option, true, nil, false)
 
+		hc.mu.Lock()
+		var extras map[string]*extraOption
 		if len(hc.extra) != 0 {
-			for url, option := range hc.extra {
-				hc.execute(url, id, option, true, nil, false)
+			extras = make(map[string]*extraOption, len(hc.extra))
+			for url, opt := range hc.extra {
+				extras[url] = cloneExtraOption(opt)
 			}
+		}
+		hc.mu.Unlock()
+
+		for url, opt := range extras {
+			hc.execute(url, id, opt, true, nil, false)
 		}
 		log.Infoln("[%s] 健康检测完成 {%s}", hc.name, id)
 		return struct{}{}, nil
@@ -238,8 +271,9 @@ func (hc *HealthCheck) execute(url, uid string, option *extraOption, stopOnFirst
 		}
 	}
 
-	targets := make([]C.Proxy, 0, len(hc.proxies))
-	for _, proxy := range hc.proxies {
+	proxies := hc.snapshotProxies()
+	targets := make([]C.Proxy, 0, len(proxies))
+	for _, proxy := range proxies {
 		if targetNames != nil {
 			if _, ok := targetNames[proxy.Name()]; !ok {
 				continue

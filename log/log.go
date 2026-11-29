@@ -3,6 +3,7 @@ package log
 import (
 	"fmt"
 	"os"
+	stdAtomic "sync/atomic"
 
 	"github.com/metacubex/mihomo/common/observable"
 
@@ -12,8 +13,15 @@ import (
 var (
 	logCh  = make(chan Event)
 	source = observable.NewObservable[Event](logCh)
-	level  = INFO
+	level  stdAtomic.Int32
 )
+
+func init() {
+	level.Store(int32(INFO))
+	log.SetOutput(os.Stdout)
+	log.SetLevel(log.DebugLevel)
+	log.SetFormatter(&chineseTextFormatter{})
+}
 
 // chineseTextFormatter 控制台输出：时间、级别为中文标签，消息体由调用方模板决定。
 type chineseTextFormatter struct{}
@@ -38,12 +46,6 @@ func (f *chineseTextFormatter) Format(entry *log.Entry) ([]byte, error) {
 		lvl = entry.Level.String()
 	}
 	return []byte(fmt.Sprintf("%s [%s] %s\n", ts, lvl, entry.Message)), nil
-}
-
-func init() {
-	log.SetOutput(os.Stdout)
-	log.SetLevel(log.DebugLevel)
-	log.SetFormatter(&chineseTextFormatter{})
 }
 
 type Event struct {
@@ -93,15 +95,15 @@ func UnSubscribe(sub observable.Subscription[Event]) {
 }
 
 func Level() LogLevel {
-	return level
+	return LogLevel(level.Load())
 }
 
 func SetLevel(newLevel LogLevel) {
-	level = newLevel
+	level.Store(int32(newLevel))
 }
 
 func print(data Event) {
-	if data.LogLevel < level {
+	if data.LogLevel < Level() {
 		return
 	}
 

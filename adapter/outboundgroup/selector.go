@@ -191,7 +191,7 @@ func (s *Selector) selectedProxy(touch bool) C.Proxy {
 }
 
 func (s *Selector) latchDefault(name string) {
-	if name == "" {
+	if name == "" || name == "COMPATIBLE" {
 		return
 	}
 	s.selectionMu.Lock()

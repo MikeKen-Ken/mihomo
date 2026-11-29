@@ -23,11 +23,12 @@ func (q *Queue[T]) Put(items ...T) {
 
 // Pop returns the head of items.
 func (q *Queue[T]) Pop() (head T) {
+	q.lock.Lock()
 	if len(q.items) == 0 {
-		return
+		q.lock.Unlock()
+		return head
 	}
 
-	q.lock.Lock()
 	head = q.items[0]
 	q.items = q.items[1:]
 	q.lock.Unlock()
@@ -36,11 +37,12 @@ func (q *Queue[T]) Pop() (head T) {
 
 // Last returns the last of item.
 func (q *Queue[T]) Last() (last T) {
+	q.lock.RLock()
 	if len(q.items) == 0 {
-		return
+		q.lock.RUnlock()
+		return last
 	}
 
-	q.lock.RLock()
 	last = q.items[len(q.items)-1]
 	q.lock.RUnlock()
 	return last

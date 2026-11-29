@@ -69,11 +69,17 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 
 // ListenPacketContext implements C.ProxyAdapter
 func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
-	proxy := f.findAliveProxy(true)
+	proxy, selection := f.findAliveProxyWithSelection(true)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(f)
 		pc = f.observePacketTraffic(ctx, pc, proxy)
+	} else {
+		f.onDialFailedWithCallbacks(ctx, proxy.Type(), err, proxy, f.testUrl, f.expectedStatus, proxyPrecheckCallbacks{
+			onFailure: func() {
+				f.healthCheckForProxy(proxy, selection)
+			},
+		})
 	}
 
 	return pc, err
@@ -242,7 +248,7 @@ func (f *Fallback) findAliveProxyWithSelection(touch bool) (C.Proxy, manualSelec
 	// 自动模式：返回第一个可用的节点
 	for _, proxy := range proxies {
 		// Only use proxy if alive and delay is within group timeout
-		if proxy.AliveForTestUrl(f.testUrl) && proxy.LastDelayForTestUrl(f.testUrl) <= uint16(timeoutMs) {
+		if proxy.AliveForTestUrl(f.testUrl) && int(proxy.LastDelayForTestUrl(f.testUrl)) <= timeoutMs {
 			f.stable.remember(proxy.Name())
 			return proxy, selection
 		}

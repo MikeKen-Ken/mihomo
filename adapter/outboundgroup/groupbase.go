@@ -619,8 +619,7 @@ type postConnectFailureConn struct {
 	callback       func(error)
 	onRead         func()
 	once           sync.Once
-	writeMux       sync.Mutex
-	written        bool
+	written        atomic.Bool
 	skipFirstWrite bool
 }
 
@@ -681,11 +680,7 @@ func (c *postConnectFailureConn) WriterReplaceable() bool {
 }
 
 func (c *postConnectFailureConn) shouldNotifyWrite() bool {
-	c.writeMux.Lock()
-	defer c.writeMux.Unlock()
-
-	if !c.written {
-		c.written = true
+	if !c.written.Swap(true) {
 		return !c.skipFirstWrite
 	}
 	return true
