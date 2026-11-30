@@ -404,6 +404,9 @@ func (r *Resolver) ResetConnection() {
 		if dr := r.defaultResolver; dr != nil {
 			dr.ResetConnection()
 		}
+		// Forget them again after: a lookup that started while the clients were being reset may be using
+		// a connection from before the change, and requests made after ResetConnection must not join it.
+		r.group.Reset()
 	}
 }
 

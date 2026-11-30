@@ -5,10 +5,12 @@ package adapter
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 )
 
 // 桌面端（非 cmfa）联通统计：与 Android connectivity.RecordDelayTestResult 同格式，
@@ -21,9 +23,9 @@ const (
 )
 
 type desktopDayCounts struct {
-	Success  int `json:"s"`
-	Failure  int `json:"f"`
-	DelaySum int `json:"ds,omitempty"`
+	Success  int64 `json:"s"`
+	Failure  int64 `json:"f"`
+	DelaySum int64 `json:"ds,omitempty"`
 }
 
 type desktopProxyEntry struct {
@@ -113,20 +115,53 @@ func desktopPersistStats() {
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
+		log.Warnln("[connectivity-stats] marshal failed: %v", err)
 		return
 	}
 	path := desktopStatsPath()
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".proxy-connectivity-stats-*.tmp")
+	if err != nil {
+		log.Warnln("[connectivity-stats] create temp file failed: %v", err)
 		return
 	}
-	_ = os.Rename(tmp, path)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		log.Warnln("[connectivity-stats] write temp file failed: %v", err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		log.Warnln("[connectivity-stats] sync temp file failed: %v", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		log.Warnln("[connectivity-stats] close temp file failed: %v", err)
+		return
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpPath, path); renameErr == nil {
+			cleanup = false
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	log.Warnln("[connectivity-stats] replace stats file failed: %v", renameErr)
 }
 
 // recordDesktopConnectivityStats 由 Proxy.URLTest 回调：成功记真实 delay，失败记 timeout 惩罚。
 // 成功与失败对称计数：只节流失败会高估不稳定节点，且与 Android 共享的计数口径不一致。
 func recordDesktopConnectivityStats(proxyName string, delay int, timeoutMs int) {
-	if proxyName == "" || proxyName == "DIRECT" || proxyName == "REJECT" {
+	switch proxyName {
+	case "", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
 		return
 	}
 	if delay == -2 || delay == -1 {
@@ -150,7 +185,7 @@ func recordDesktopConnectivityStats(proxyName string, delay int, timeoutMs int) 
 func persistDesktopStatsBatch(samples []desktopStatsSample) {
 	desktopStatsMu.Lock()
 	defer desktopStatsMu.Unlock()
-	withConnectivityStatsDiskLock(func() {
+	if !withConnectivityStatsDiskLock(func() {
 		file := desktopLoadStatsFromDisk()
 		desktopStatsCache = file.Data
 		desktopStatsSync = file.Sync
@@ -162,7 +197,9 @@ func persistDesktopStatsBatch(samples []desktopStatsSample) {
 		}
 		desktopPruneExpiredEntries(time.Now())
 		desktopPersistStats()
-	})
+	}) {
+		log.Warnln("[connectivity-stats] dropped %d sample(s) due to disk lock failure", len(samples))
+	}
 }
 
 func applyDesktopStatsSample(sample desktopStatsSample) {
@@ -175,13 +212,13 @@ func applyDesktopStatsSample(sample desktopStatsSample) {
 	counts := entry.Days[day]
 	if sample.success {
 		counts.Success++
-		counts.DelaySum += sample.delay
+		counts.DelaySum += int64(sample.delay)
 		if now.Unix() > entry.LastSuccessAt {
 			entry.LastSuccessAt = now.Unix()
 		}
 	} else {
 		counts.Failure++
-		counts.DelaySum += sample.timeout
+		counts.DelaySum += int64(sample.timeout)
 	}
 	entry.Days[day] = counts
 	desktopStatsCache[proxyName] = entry

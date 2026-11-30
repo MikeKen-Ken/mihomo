@@ -137,3 +137,14 @@ func BenchmarkDesktopStatsPersistence(b *testing.B) {
 		})
 	}
 }
+
+func TestDesktopStatsIgnoresBuiltinPolicies(t *testing.T) {
+	statsTestHome(t)
+	for _, name := range []string{"", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"} {
+		recordDesktopConnectivityStats(name, 20, 5000)
+	}
+	data := desktopLoadStatsFromDisk().Data
+	if len(data) != 0 {
+		t.Fatalf("expected built-in policies to be ignored, got %+v", data)
+	}
+}

@@ -6,16 +6,18 @@ import (
 	"os"
 	"time"
 
+	"github.com/metacubex/mihomo/log"
 	"golang.org/x/sys/windows"
 )
 
-func withConnectivityStatsDiskLock(fn func()) {
+func withConnectivityStatsDiskLock(fn func()) bool {
 	lockPath := desktopStatsPath() + ".lock"
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
 		if err != nil {
-			return
+			log.Warnln("[connectivity-stats] open lock file failed: %v", err)
+			return false
 		}
 		var ol windows.Overlapped
 		err = windows.LockFileEx(
@@ -33,11 +35,12 @@ func withConnectivityStatsDiskLock(fn func()) {
 				_ = f.Close()
 			}()
 			fn()
-			return
+			return true
 		}
 		_ = f.Close()
 		if time.Now().After(deadline) {
-			return
+			log.Warnln("[connectivity-stats] timed out waiting for disk lock: %v", err)
+			return false
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
