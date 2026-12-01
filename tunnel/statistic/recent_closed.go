@@ -15,8 +15,9 @@ const (
 
 // RecentClosedItem is a REJECT (or REJECT-DROP / PASS) connection closed before the UI poll interval could observe it.
 type RecentClosedItem struct {
-	Info     TrackerInfo
-	ClosedAt time.Time
+	Info      TrackerInfo
+	ClosedAt  time.Time
+	dedupeKey string
 }
 
 type recentClosedBuffer struct {
@@ -80,16 +81,18 @@ func recordRecentClosedIfNeeded(info *TrackerInfo) {
 		return
 	}
 	now := time.Now()
+	key, hasKey := rejectDedupeKey(info)
 	item := RecentClosedItem{
-		Info:     snapshotTrackerInfo(info),
-		ClosedAt: now,
+		Info:      snapshotTrackerInfo(info),
+		ClosedAt:  now,
+		dedupeKey: key,
 	}
 	recentClosed.mu.Lock()
 	defer recentClosed.mu.Unlock()
 	recentClosed.pruneLocked(now)
-	if key, ok := rejectDedupeKey(info); ok {
+	if hasKey {
 		for i := range recentClosed.entries {
-			if existingKey, ok2 := rejectDedupeKey(&recentClosed.entries[i].Info); ok2 && existingKey == key {
+			if recentClosed.entries[i].dedupeKey == key {
 				recentClosed.entries[i] = item
 				return
 			}
@@ -97,7 +100,10 @@ func recordRecentClosedIfNeeded(info *TrackerInfo) {
 	}
 	recentClosed.entries = append(recentClosed.entries, item)
 	if len(recentClosed.entries) > recentClosedMaxEntries {
-		recentClosed.entries = recentClosed.entries[len(recentClosed.entries)-recentClosedMaxEntries:]
+		overflow := len(recentClosed.entries) - recentClosedMaxEntries
+		copy(recentClosed.entries, recentClosed.entries[overflow:])
+		clear(recentClosed.entries[recentClosedMaxEntries:])
+		recentClosed.entries = recentClosed.entries[:recentClosedMaxEntries]
 	}
 }
 
@@ -110,6 +116,7 @@ func (b *recentClosedBuffer) pruneLocked(now time.Time) {
 			i++
 		}
 	}
+	clear(b.entries[i:])
 	b.entries = b.entries[:i]
 }
 
