@@ -4,12 +4,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sort"
 	"time"
 
 	"github.com/metacubex/sing/common/metadata"
 
 	"github.com/metacubex/mihomo/common/lru"
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/constant/sniffer"
 	"github.com/metacubex/mihomo/log"
@@ -21,9 +23,14 @@ var (
 	ErrNoClue               = errors.New("not enough information for making a decision")
 )
 
+type snifferEntry struct {
+	sniffer sniffer.Sniffer
+	config  SnifferConfig
+}
+
 type Dispatcher struct {
 	enable          bool
-	sniffers        map[sniffer.Sniffer]SnifferConfig
+	sniffers        []snifferEntry
 	forceDomain     []C.DomainMatcher
 	skipSrcAddress  []C.IpMatcher
 	skipDstAddress  []C.IpMatcher
@@ -34,9 +41,11 @@ type Dispatcher struct {
 }
 
 func (sd *Dispatcher) shouldOverride(metadata *C.Metadata) bool {
-	for _, matcher := range sd.skipDstAddress {
-		if matcher.MatchIp(metadata.DstIP) {
-			return false
+	if !resolver.IsFakeIP(metadata.DstIP) {
+		for _, matcher := range sd.skipDstAddress {
+			if matcher.MatchIp(metadata.DstIP) {
+				return false
+			}
 		}
 	}
 	for _, matcher := range sd.skipSrcAddress {
@@ -68,7 +77,9 @@ func (sd *Dispatcher) forceSniff(metadata *C.Metadata) bool {
 func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSender) C.PacketSender {
 	metadata := packet.Metadata()
 	if sd.shouldOverride(metadata) {
-		for current, config := range sd.sniffers {
+		for _, entry := range sd.sniffers {
+			current := entry.sniffer
+			config := entry.config
 			if current.SupportNetwork() == C.UDP || current.SupportNetwork() == C.ALLNet {
 				inWhitelist := current.SupportPort(metadata.DstPort)
 				overrideDest := config.OverrideDest
@@ -105,12 +116,11 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
 func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool {
 	if sd.shouldOverride(metadata) {
 		inWhitelist := false
-		overrideDest := false
-		for sniffer, config := range sd.sniffers {
-			if sniffer.SupportNetwork() == C.TCP || sniffer.SupportNetwork() == C.ALLNet {
-				inWhitelist = sniffer.SupportPort(metadata.DstPort)
-				if inWhitelist {
-					overrideDest = config.OverrideDest
+		for _, entry := range sd.sniffers {
+			s := entry.sniffer
+			if s.SupportNetwork() == C.TCP || s.SupportNetwork() == C.ALLNet {
+				if s.SupportPort(metadata.DstPort) {
+					inWhitelist = true
 					break
 				}
 			}
@@ -129,7 +139,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 			}
 		}
 
-		host, err := sd.sniffDomain(conn, metadata)
+		host, overrideDest, err := sd.sniffDomain(conn, metadata)
 		if err != nil {
 			if !forceSniffer {
 				sd.cacheSniffFailed(metadata)
@@ -181,13 +191,14 @@ func (sd *Dispatcher) Enable() bool {
 	return sd != nil && sd.enable
 }
 
-func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (string, error) {
+func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (string, bool, error) {
 	//defer func(start time.Time) {
 	//	log.Debugln("[Sniffer] [%s] Sniffing took %s", metadata.DstIP, time.Since(start))
 	//}(time.Now())
 
-	for s := range sd.sniffers {
-		if s.SupportNetwork() == C.TCP && s.SupportPort(metadata.DstPort) {
+	for _, entry := range sd.sniffers {
+		s := entry.sniffer
+		if (s.SupportNetwork() == C.TCP || s.SupportNetwork() == C.ALLNet) && s.SupportPort(metadata.DstPort) {
 			_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
 			_, err := conn.Peek(1)
 			_ = conn.SetReadDeadline(time.Time{})
@@ -199,7 +210,7 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 					_ = conn.Close()
 				}
 
-				return "", err
+				return "", false, err
 			}
 
 			bufferedLen := conn.Buffered()
@@ -235,11 +246,11 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 			}
 
 			//log.Debugln("[Sniffer] [%s] [%s] Sniffed [%s]", metadata.DstIP, s.Protocol(), host)
-			return host, nil
+			return host, entry.config.OverrideDest, nil
 		}
 	}
 
-	return "", ErrorSniffFailed
+	return "", false, ErrorSniffFailed
 }
 
 func (sd *Dispatcher) cacheSniffFailed(metadata *C.Metadata) {
@@ -273,7 +284,7 @@ func NewDispatcher(snifferConfig *Config) (*Dispatcher, error) {
 		skipList:        lru.New(lru.WithSize[netip.AddrPort, uint8](128), lru.WithAge[netip.AddrPort, uint8](600)),
 		forceDnsMapping: snifferConfig.ForceDnsMapping,
 		parsePureIp:     snifferConfig.ParsePureIp,
-		sniffers:        make(map[sniffer.Sniffer]SnifferConfig, len(snifferConfig.Sniffers)),
+		sniffers:        make([]snifferEntry, 0, len(snifferConfig.Sniffers)),
 	}
 
 	for snifferName, config := range snifferConfig.Sniffers {
@@ -282,8 +293,11 @@ func NewDispatcher(snifferConfig *Config) (*Dispatcher, error) {
 			log.Errorln("嗅探器名称[%s] 无效", snifferName)
 			return &Dispatcher{enable: false}, err
 		}
-		dispatcher.sniffers[s] = config
+		dispatcher.sniffers = append(dispatcher.sniffers, snifferEntry{sniffer: s, config: config})
 	}
+	sort.Slice(dispatcher.sniffers, func(i, j int) bool {
+		return dispatcher.sniffers[i].sniffer.Protocol() < dispatcher.sniffers[j].sniffer.Protocol()
+	})
 
 	return &dispatcher, nil
 }
