@@ -18,6 +18,13 @@ type entry struct {
 	LocalLockMap    xsync.Map[string, *sync.Cond]
 }
 
+func (t *Table) Get(key string) C.PacketSender {
+	if item, exist := t.mapping.Load(key); exist {
+		return item.PacketSender
+	}
+	return nil
+}
+
 func (t *Table) GetOrCreate(key string, maker func() C.PacketSender) (C.PacketSender, bool) {
 	item, loaded := t.mapping.LoadOrStoreFn(key, func() *entry {
 		return &entry{

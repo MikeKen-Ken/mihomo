@@ -578,6 +578,12 @@ func handleUDPConn(packet C.PacketAdapter) {
 	}
 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
 
+	key := packet.Key()
+	if sender := natTable.Get(key); sender != nil {
+		sender.Send(packet)
+		return
+	}
+
 	fakeIP := metadata.DstIP
 	fakeIPRecordMissing := false
 	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
@@ -594,7 +600,6 @@ func handleUDPConn(packet C.PacketAdapter) {
 			return
 		}
 	}
-	key := packet.Key()
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
 		sender := newPacketSender()
 		if sniffingEnable && snifferDispatcher.Enable() {
