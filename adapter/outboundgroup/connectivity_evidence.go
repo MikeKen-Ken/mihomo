@@ -4,11 +4,14 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/networkrecovery"
 )
+
+const trafficRecordThrottleNs = int64(250 * time.Millisecond)
 
 // Keep the latest proxy plus the proxy under investigation, regardless of provider size.
 type trafficEvidence struct {
@@ -18,18 +21,23 @@ type trafficEvidence struct {
 	coreReportedAt time.Time
 	checking       string
 	checkedAt      time.Time
+	checkingActive atomic.Bool
+	lastRecordNs   atomic.Int64
+	lastProxy      atomic.Pointer[string]
 }
 
 func (e *trafficEvidence) beginCheck(proxy string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.checking, e.checkedAt = proxy, time.Time{}
+	e.checkingActive.Store(true)
 }
 
 func (e *trafficEvidence) endCheck() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.checking, e.checkedAt = "", time.Time{}
+	e.checkingActive.Store(false)
 }
 
 func recordProbeHealth(proxy C.Proxy, url string, delay uint16, healthy bool) {
@@ -39,13 +47,26 @@ func recordProbeHealth(proxy C.Proxy, url string, delay uint16, healthy bool) {
 }
 
 func (e *trafficEvidence) record(proxy string) {
+	if !e.checkingActive.Load() {
+		if last := e.lastProxy.Load(); last != nil && *last == proxy {
+			if time.Now().UnixNano()-e.lastRecordNs.Load() < trafficRecordThrottleNs {
+				return
+			}
+		}
+	}
+
 	e.mu.Lock()
 	now := time.Now()
 	markCore := now.Sub(e.coreReportedAt) >= time.Second
 	if markCore {
 		e.coreReportedAt = now
 	}
+	if e.proxy != proxy || e.lastProxy.Load() == nil {
+		p := proxy
+		e.lastProxy.Store(&p)
+	}
 	e.proxy, e.at = proxy, now
+	e.lastRecordNs.Store(now.UnixNano())
 	if e.checking == proxy {
 		e.checkedAt = now
 	}

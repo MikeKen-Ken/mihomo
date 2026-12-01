@@ -653,17 +653,13 @@ func (c *postConnectFailureConn) ReadBuffer(buffer *buf.Buffer) error {
 
 func (c *postConnectFailureConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
-	if c.shouldNotifyWrite() {
-		c.notify(err)
-	}
+	c.observeWrite(err)
 	return n, err
 }
 
 func (c *postConnectFailureConn) WriteBuffer(buffer *buf.Buffer) error {
 	err := c.Conn.WriteBuffer(buffer)
-	if c.shouldNotifyWrite() {
-		c.notify(err)
-	}
+	c.observeWrite(err)
 	return err
 }
 
@@ -679,11 +675,15 @@ func (c *postConnectFailureConn) WriterReplaceable() bool {
 	return false
 }
 
-func (c *postConnectFailureConn) shouldNotifyWrite() bool {
-	if !c.written.Swap(true) {
-		return !c.skipFirstWrite
+func (c *postConnectFailureConn) observeWrite(err error) {
+	if !c.written.Load() {
+		if !c.written.Swap(true) && c.skipFirstWrite {
+			return
+		}
 	}
-	return true
+	if err != nil {
+		c.notify(err)
+	}
 }
 
 func (gb *GroupBase) observePostConnectFailure(ctx context.Context, c C.Conn, adapterType C.AdapterType, proxy C.Proxy, testURL, expectedStatus string, skipFirstWrite bool, fn func()) C.Conn {

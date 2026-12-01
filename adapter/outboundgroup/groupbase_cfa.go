@@ -4,11 +4,42 @@ package outboundgroup
 
 import (
 	"encoding/json"
+	"sync"
+	"time"
 
 	"cfa/native/delegate"
 )
 
-const healthCheckEventVersion = 1
+const (
+	healthCheckEventVersion      = 1
+	proxyGroupRefreshDebounceWin = 500 * time.Millisecond
+)
+
+var (
+	proxyGroupRefreshMu    sync.Mutex
+	proxyGroupRefreshDirty = make(map[string]struct{})
+	proxyGroupRefreshTimer *time.Timer
+)
+
+func flushProxyGroupRefresh() {
+	proxyGroupRefreshMu.Lock()
+	if len(proxyGroupRefreshDirty) == 0 {
+		proxyGroupRefreshTimer = nil
+		proxyGroupRefreshMu.Unlock()
+		return
+	}
+	names := make([]string, 0, len(proxyGroupRefreshDirty))
+	for name := range proxyGroupRefreshDirty {
+		names = append(names, name)
+	}
+	clear(proxyGroupRefreshDirty)
+	proxyGroupRefreshTimer = nil
+	proxyGroupRefreshMu.Unlock()
+
+	for _, name := range names {
+		delegate.NotifyHealthCheckTriggered(marshalHealthCheckEvent("proxy-group-refresh", name, ""))
+	}
+}
 
 type healthCheckEvent struct {
 	V     int    `json:"v"`
@@ -47,7 +78,12 @@ func notifyMaxConnectTimesTestTriggered(groupName string, proxyName string) {
 }
 
 func notifyProxyGroupRefresh(groupName string) {
-	delegate.NotifyHealthCheckTriggered(marshalHealthCheckEvent("proxy-group-refresh", groupName, ""))
+	proxyGroupRefreshMu.Lock()
+	proxyGroupRefreshDirty[groupName] = struct{}{}
+	if proxyGroupRefreshTimer == nil {
+		proxyGroupRefreshTimer = time.AfterFunc(proxyGroupRefreshDebounceWin, flushProxyGroupRefresh)
+	}
+	proxyGroupRefreshMu.Unlock()
 }
 
 func NotifyProxyGroupRefresh(groupName string) {

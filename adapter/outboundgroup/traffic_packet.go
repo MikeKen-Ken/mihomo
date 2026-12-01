@@ -28,6 +28,10 @@ func (c *trafficPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
 	return data, put, addr, err
 }
 
+func (c *trafficPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
 func (gb *GroupBase) observePacketTraffic(ctx context.Context, pc C.PacketConn, proxy C.Proxy) C.PacketConn {
 	if pc == nil || proxy == nil || C.SuppressGroupOutboundFailureStats(ctx) {
 		return pc
