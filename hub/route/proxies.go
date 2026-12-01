@@ -29,6 +29,7 @@ func proxyRouter() http.Handler {
 		r.Use(parseProxyName, findProxyByName)
 		r.Get("/", getProxy)
 		r.Get("/delay", getProxyDelay)
+		r.Get("/google-check", getProxyGoogleCheck)
 		r.Put("/", updateProxy)
 		r.Delete("/", unfixedProxy)
 	})
