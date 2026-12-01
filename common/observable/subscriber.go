@@ -12,7 +12,10 @@ type Subscriber[T any] struct {
 }
 
 func (s *Subscriber[T]) Emit(item T) {
-	s.buffer <- item
+	select {
+	case s.buffer <- item:
+	default:
+	}
 }
 
 func (s *Subscriber[T]) Out() Subscription[T] {

@@ -147,3 +147,44 @@ func Benchmark_Observable_1000(b *testing.B) {
 	close(ch)
 	wg.Wait()
 }
+
+func TestObservable_SlowSubscriberNoDeadlock(t *testing.T) {
+	ch := make(chan int)
+	src := NewObservable[int](ch)
+
+	slowSub, err := src.Subscribe()
+	assert.Nil(t, err)
+	assert.True(t, src.HasSubscribers())
+
+	fastSub, err := src.Subscribe()
+	assert.Nil(t, err)
+
+	fastDone := make(chan int, 1)
+	go func() {
+		count := 0
+		for range fastSub {
+			count++
+		}
+		fastDone <- count
+	}()
+
+	// Emit well past the 200-item subscriber buffer without reading slowSub.
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 500; i++ {
+			ch <- i
+		}
+		src.UnSubscribe(slowSub)
+		close(ch)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow subscriber blocked Emit or deadlocked UnSubscribe")
+	}
+
+	assert.Equal(t, 500, <-fastDone)
+	assert.False(t, src.HasSubscribers())
+}

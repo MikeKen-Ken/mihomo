@@ -11,7 +11,7 @@ import (
 )
 
 var (
-	logCh  = make(chan Event)
+	logCh  = make(chan Event, 256)
 	source = observable.NewObservable[Event](logCh)
 	level  stdAtomic.Int32
 )
@@ -76,6 +76,9 @@ func Errorln(format string, v ...any) {
 }
 
 func Debugln(format string, v ...any) {
+	if Level() > DEBUG && !source.HasSubscribers() {
+		return
+	}
 	event := newLog(DEBUG, format, v...)
 	logCh <- event
 	print(event)
