@@ -633,12 +633,22 @@ func (doh *dnsOverHTTPS) probeH3(
 		return addr, quicErr
 	case tlsErr := <-chTLS:
 		if tlsErr != nil {
-			// Return immediately, TLS failed.
+			// TLS failed; wait for QUIC probe outcome rather than assuming HTTP/3 works.
 			log.Debugln("探测 TLS: %v", tlsErr)
-			return addr, nil
+			select {
+			case quicErr := <-chQuic:
+				if quicErr != nil {
+					return "", fmt.Errorf("TLS failed (%w) and QUIC failed (%w)", tlsErr, quicErr)
+				}
+				return addr, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
 		}
 
 		return "", errors.New("TLS was faster than QUIC, prefer it")
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
 }
 

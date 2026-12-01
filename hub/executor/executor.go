@@ -19,6 +19,7 @@ import (
 	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/fakeip"
 	"github.com/metacubex/mihomo/component/geodata"
 	mihomoHttp "github.com/metacubex/mihomo/component/http"
 	"github.com/metacubex/mihomo/component/iface"
@@ -337,7 +338,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 
 func makeDNSStateKey(c *config.DNS, generalIPv6 bool) string {
 	return fmt.Sprintf(
-		"%t|%t|%t|%s|%s|%d|%s|%v|%s|%s|%s|%s|%s|%s|%s|%t",
+		"%t|%t|%t|%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%t",
 		c.Enable,
 		c.IPv6,
 		generalIPv6,
@@ -345,7 +346,7 @@ func makeDNSStateKey(c *config.DNS, generalIPv6 bool) string {
 		c.FakeIPRange,
 		c.FakeIPTTL,
 		c.FakeIPRange6,
-		c.FakeIPSkipper,
+		fakeIPSkipperStateKey(c.FakeIPSkipper),
 		nameServerStateKey(c.NameServer),
 		nameServerStateKey(c.Fallback),
 		nameServerStateKey(c.DefaultNameserver),
@@ -355,6 +356,31 @@ func makeDNSStateKey(c *config.DNS, generalIPv6 bool) string {
 		nameServerStateKey(c.DirectNameServer),
 		c.DirectFollowPolicy,
 	)
+}
+
+func fakeIPSkipperStateKey(skipper *fakeip.Skipper) string {
+	if skipper == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(skipper.Mode.String())
+	if len(skipper.RawFilter) > 0 {
+		b.WriteByte(':')
+		b.WriteString(strings.Join(skipper.RawFilter, ","))
+		return b.String()
+	}
+	if len(skipper.Rules) > 0 {
+		parts := make([]string, 0, len(skipper.Rules))
+		for _, r := range skipper.Rules {
+			if r == nil {
+				continue
+			}
+			parts = append(parts, fmt.Sprintf("%s,%s,%s", r.RuleType().String(), r.Payload(), r.Adapter()))
+		}
+		b.WriteByte(':')
+		b.WriteString(strings.Join(parts, ";"))
+	}
+	return b.String()
 }
 
 func nameServerStateKey(servers []dns.NameServer) string {

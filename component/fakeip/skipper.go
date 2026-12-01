@@ -10,9 +10,10 @@ const (
 )
 
 type Skipper struct {
-	Rules []C.Rule
-	Host  []C.DomainMatcher
-	Mode  C.FilterMode
+	Rules     []C.Rule
+	Host      []C.DomainMatcher
+	Mode      C.FilterMode
+	RawFilter []string
 }
 
 // ShouldSkipped return if domain should be skipped

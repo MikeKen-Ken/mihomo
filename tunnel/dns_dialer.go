@@ -151,7 +151,7 @@ func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net
 	}
 
 	var rule C.Rule
-	if proxyAdapter == nil {
+	if proxyAdapter == nil && len(proxyName) != 0 {
 		if proxyName == DnsRespectRules {
 			proxyAdapter, rule, err = resolveMetadata(metadata)
 			if err != nil {

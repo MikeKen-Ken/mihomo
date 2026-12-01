@@ -1602,7 +1602,10 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 			}
 		}
 
-		skipper := &fakeip.Skipper{Mode: cfg.FakeIPFilterMode}
+		skipper := &fakeip.Skipper{
+			Mode:      cfg.FakeIPFilterMode,
+			RawFilter: append([]string(nil), cfg.FakeIPFilter...),
+		}
 
 		if cfg.FakeIPFilterMode == C.FilterRule {
 			rules, err := parseFakeIPRules(cfg.FakeIPFilter, ruleProviders)
