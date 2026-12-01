@@ -86,6 +86,21 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 	}()
 
 	ips, err = r.lookupIP(ctx, host, D.TypeA)
+	if len(ips) == 0 {
+		select {
+		case ipv6s, open := <-ch:
+			if !open || len(ipv6s) == 0 {
+				if err != nil {
+					return nil, err
+				}
+				return nil, resolver.ErrIPNotFound
+			}
+			return ipv6s, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
 	var waitIPv6 *time.Timer
 	if r != nil && r.ipv6Timeout > 0 {
 		waitIPv6 = time.NewTimer(r.ipv6Timeout)
@@ -95,10 +110,9 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 	defer waitIPv6.Stop()
 	select {
 	case ipv6s, open := <-ch:
-		if !open && err != nil {
-			return nil, resolver.ErrIPNotFound
+		if open {
+			ips = append(ips, ipv6s...)
 		}
-		ips = append(ips, ipv6s...)
 	case <-waitIPv6.C:
 		// wait ipv6 result
 	}
@@ -154,7 +168,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	}
 	continueFetch := false
 	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if continueFetch {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()

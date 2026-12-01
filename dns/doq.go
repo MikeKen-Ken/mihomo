@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"strconv"
@@ -181,7 +182,7 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	// write-direction of the stream, but does not prevent reading from it.
 	_ = stream.Close()
 
-	return doq.readMsg(stream)
+	return doq.readMsg(ctx, stream)
 }
 
 // AddPrefix adds a 2-byte prefix with the DNS message length.
@@ -204,22 +205,26 @@ func (doq *dnsOverQUIC) shouldRetry(err error) (ok bool) {
 // connection.  If it is false, we will forcibly create a new connection and
 // close the existing one if needed.
 func (doq *dnsOverQUIC) getConnection(ctx context.Context, useCached bool) (*quic.Conn, error) {
-	var conn *quic.Conn
 	doq.connMu.RLock()
-	conn = doq.conn
+	conn := doq.conn
 	if conn != nil && useCached {
 		doq.connMu.RUnlock()
 
 		return conn, nil
 	}
-	if conn != nil {
-		// we're recreating the connection, let's create a new one.
-		_ = conn.CloseWithError(QUICCodeNoError, "")
-	}
 	doq.connMu.RUnlock()
 
 	doq.connMu.Lock()
 	defer doq.connMu.Unlock()
+
+	if doq.conn != nil && useCached {
+		return doq.conn, nil
+	}
+	if doq.conn != nil {
+		// we're recreating the connection, let's close the existing one first.
+		_ = doq.conn.CloseWithError(QUICCodeNoError, "")
+		doq.conn = nil
+	}
 
 	var err error
 	conn, err = doq.openConnection(ctx)
@@ -233,8 +238,8 @@ func (doq *dnsOverQUIC) getConnection(ctx context.Context, useCached bool) (*qui
 
 // hasConnection returns true if there's an active QUIC connection.
 func (doq *dnsOverQUIC) hasConnection() (ok bool) {
-	doq.connMu.Lock()
-	defer doq.connMu.Unlock()
+	doq.connMu.RLock()
+	defer doq.connMu.RUnlock()
 
 	return doq.conn != nil
 }
@@ -366,23 +371,36 @@ func (doq *dnsOverQUIC) closeConnWithError(err error) {
 }
 
 // readMsg reads the incoming DNS message from the QUIC stream.
-func (doq *dnsOverQUIC) readMsg(stream *quic.Stream) (m *D.Msg, err error) {
-	respBuf := pool.Get(MaxMsgSize)
-	defer pool.Put(respBuf)
-
-	n, err := stream.Read(respBuf)
-	if err != nil && n == 0 {
-		return nil, fmt.Errorf("reading response from %s: %w", doq.Address(), err)
+func (doq *dnsOverQUIC) readMsg(ctx context.Context, stream *quic.Stream) (m *D.Msg, err error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetReadDeadline(deadline)
 	}
+	return doq.readMsgFromReader(stream)
+}
 
+func (doq *dnsOverQUIC) readMsgFromReader(r io.Reader) (*D.Msg, error) {
 	// All DNS messages (queries and responses) sent over DoQ connections MUST
 	// be encoded as a 2-octet length field followed by the message content as
 	// specified in [RFC1035].
-	// IMPORTANT: Note, that we ignore this prefix here as this implementation
-	// does not support receiving multiple messages over a single connection.
-	m = new(D.Msg)
-	err = m.Unpack(respBuf[2:])
-	if err != nil {
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		return nil, fmt.Errorf("reading response length from %s: %w", doq.Address(), err)
+	}
+
+	msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if msgLen <= 0 || msgLen > MaxMsgSize {
+		return nil, fmt.Errorf("invalid response length %d from %s", msgLen, doq.Address())
+	}
+
+	respBuf := pool.Get(MaxMsgSize)
+	defer pool.Put(respBuf)
+
+	if _, err := io.ReadFull(r, respBuf[:msgLen]); err != nil {
+		return nil, fmt.Errorf("reading response from %s: %w", doq.Address(), err)
+	}
+
+	m := new(D.Msg)
+	if err := m.Unpack(respBuf[:msgLen]); err != nil {
 		return nil, fmt.Errorf("unpacking response from %s: %w", doq.Address(), err)
 	}
 

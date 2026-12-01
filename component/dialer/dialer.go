@@ -217,6 +217,9 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 	}
 
 	preferIPVersion := opt.prefer
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	fallbackTicker := time.NewTicker(dualStackFallbackTimeout)
 	defer fallbackTicker.Stop()
 
@@ -238,7 +241,7 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 				}
 			}
 		}()
-		result.Conn, result.error = dialFn(ctx, network, ips, port, opt)
+		result.Conn, result.error = dialFn(raceCtx, network, ips, port, opt)
 	}
 
 	if len(ipv4s) != 0 {
@@ -272,7 +275,13 @@ loop:
 			}
 			if res.error == nil {
 				if res.isPrimary {
+					if fallback.Conn != nil {
+						_ = fallback.Conn.Close()
+					}
 					return res.Conn, nil
+				}
+				if fallback.Conn != nil {
+					_ = fallback.Conn.Close()
 				}
 				fallback = res
 			} else {
@@ -292,12 +301,19 @@ loop:
 }
 
 func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
+	return parallelDialContextWith(ctx, dialContext, network, ips, port, opt)
+}
+
+func parallelDialContextWith(ctx context.Context, dialFn func(context.Context, string, netip.Addr, string, option) (net.Conn, error), network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
 	if len(ips) == 0 {
 		return nil, ErrorNoIpAddress
 	}
 	if len(ips) == 1 {
-		return dialContext(ctx, network, ips[0], port, opt)
+		return dialFn(ctx, network, ips[0], port, opt)
 	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	results := make(chan dialResult)
 	returned := make(chan struct{})
 	defer close(returned)
@@ -312,11 +328,11 @@ func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, 
 				}
 			}
 		}()
-		result.Conn, result.error = dialContext(ctx, network, ip, port, opt)
+		result.Conn, result.error = dialFn(ctx, network, ip, port, opt)
 	}
 
 	for _, ip := range ips {
-		go racer(ctx, ip)
+		go racer(raceCtx, ip)
 	}
 	var errs []error
 	for i := 0; i < len(ips); i++ {
