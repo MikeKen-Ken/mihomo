@@ -61,11 +61,8 @@ func (p *Pool) Lookup(host string) netip.Addr {
 
 // dropStaleMapping removes inconsistent host<->ip entries before re-allocation.
 func (p *Pool) dropStaleMapping(host string, ip netip.Addr) {
-	if back, ok := p.store.GetByIP(ip); ok {
+	if back, ok := p.store.GetByIP(ip); ok && strings.EqualFold(back, host) {
 		p.store.DelByIP(ip)
-		if !strings.EqualFold(back, host) {
-			p.store.DeleteByHost(host)
-		}
 		return
 	}
 	p.store.DeleteByHost(host)
@@ -93,6 +90,32 @@ func (p *Pool) DelIP(ip netip.Addr) {
 	defer p.mux.Unlock()
 
 	p.store.DelByIP(ip)
+}
+
+// Record stores a recovered host<->ip mapping so the address won't be re-allocated before wraparound.
+func (p *Pool) Record(ip netip.Addr, host string) {
+	if !ip.IsValid() || host == "" || !p.ipnet.Contains(ip) || ip == p.gateway || ip == p.last {
+		return
+	}
+	host = strings.ToLower(host)
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
+	if oldHost, ok := p.store.GetByIP(ip); ok && !strings.EqualFold(oldHost, host) {
+		if mappedIP, exist := p.store.GetByHost(oldHost); !exist || mappedIP == ip {
+			p.store.DeleteByHost(oldHost)
+		}
+	}
+	if oldIP, ok := p.store.GetByHost(host); ok && oldIP != ip {
+		if back, ok := p.store.GetByIP(oldIP); ok && strings.EqualFold(back, host) {
+			p.store.DelByIP(oldIP)
+		} else {
+			p.store.DeleteByHost(host)
+		}
+	}
+
+	p.store.PutByIP(ip, host)
+	p.store.PutByHost(host, ip)
 }
 
 // Gateway return gateway ip
@@ -127,10 +150,16 @@ func (p *Pool) CloneFrom(o *Pool) {
 }
 
 func (p *Pool) get(host string) netip.Addr {
-	p.offset = p.offset.Next()
-	if !p.offset.Less(p.last) {
-		p.cycle = true
-		p.offset = p.first
+	for {
+		p.offset = p.offset.Next()
+		if !p.offset.Less(p.last) {
+			p.cycle = true
+			p.offset = p.first
+			break
+		}
+		if p.cycle || !p.store.Exist(p.offset) {
+			break
+		}
 	}
 
 	if p.cycle || p.store.Exist(p.offset) {

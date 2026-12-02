@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/metacubex/chi/render"
 	"github.com/metacubex/http"
@@ -323,7 +324,6 @@ func extractYouTubeRegion(body string) string {
 	for _, re := range []*regexp.Regexp{
 		youtubeContentRegionRegex,
 		youtubeInnertubeGLRegex,
-		youtubeCountryCodeRegex,
 	} {
 		if match := re.FindStringSubmatch(body); len(match) == 2 {
 			return match[1]
@@ -621,6 +621,9 @@ func classifyGooglePlayResponse(statusCode int, finalURL string, body string) go
 // (www.google.cn or explicit CN/HK/etc. region tag) so half-CN IPs are caught
 // without false-positiving on countries where YouTube Premium is merely not sold.
 func classifyYouTubeCrossCheck(statusCode int, finalURL string, body string) (googleCheckResult, bool) {
+	if _, matched := classifyCommonInterstitial(statusCode, finalURL, body, "gemini+youtube"); matched {
+		return googleCheckResult{}, false
+	}
 	lowerURL := strings.ToLower(finalURL)
 	if strings.Contains(lowerURL, "google.cn") || strings.Contains(body, "www.google.cn") {
 		return googleCheckResult{
@@ -672,6 +675,19 @@ func classifyPrimaryResponse(statusCode int, finalURL string, body string, spec 
 		return res
 	}
 
+	if !isGeminiPrimaryURL(spec.PrimaryURL) && (spec.RegionRegex != nil || len(spec.BlockKeywords) > 0) {
+		if res, matched := classifyCommonInterstitial(statusCode, finalURL, body, "custom"); matched {
+			return res
+		}
+		return googleCheckResult{
+			Status:     "inconclusive",
+			Supported:  false,
+			Probe:      "custom",
+			Reason:     fmt.Sprintf("Custom probe inconclusive response (HTTP %d)", statusCode),
+			HTTPStatus: statusCode,
+		}
+	}
+
 	geminiRes := classifyGeminiResponse(statusCode, finalURL, body)
 	if geminiRes.Status != "inconclusive" {
 		return geminiRes
@@ -702,6 +718,8 @@ func applyGoogleProbeHeaders(req *http.Request) {
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	if req.URL != nil && isConsentCookieHost(req.URL.Hostname()) {
 		req.Header.Set("Cookie", googleConsentCookie)
+	} else {
+		req.Header.Del("Cookie")
 	}
 }
 
@@ -728,7 +746,10 @@ func fetchGoogleProbePage(ctx context.Context, client *http.Client, targetURL st
 		return resp.StatusCode, finalURL, "", err
 	}
 
-	return resp.StatusCode, finalURL, string(bodyBytes), nil
+	if len(bodyBytes) > 0 {
+		body = unsafe.String(unsafe.SliceData(bodyBytes), len(bodyBytes))
+	}
+	return resp.StatusCode, finalURL, body, nil
 }
 
 func probeGoogleRegionWithClient(ctx context.Context, client *http.Client, spec googleProbeSpec) googleCheckResult {
@@ -834,7 +855,9 @@ func getProxyGoogleCheck(w http.ResponseWriter, r *http.Request) {
 		},
 		TLSHandshakeTimeout: timeout,
 		TLSClientConfig:     tlsConfig,
-		DisableKeepAlives:   true,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     5 * time.Second,
 	}
 	// Keep Jar nil so every probe runs strictly anonymously like an incognito tab.
 	client := http.Client{
@@ -848,7 +871,10 @@ func getProxyGoogleCheck(w http.ResponseWriter, r *http.Request) {
 			return nil
 		},
 	}
-	defer client.CloseIdleConnections()
+	defer func() {
+		client.CloseIdleConnections()
+		transport.CloseHttp2Connections()
+	}()
 
 	res := probeGoogleRegionWithClient(ctx, &client, spec)
 	res.LatencyMs = time.Since(start).Milliseconds()

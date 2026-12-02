@@ -123,7 +123,7 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 		msg, err = doq.exchangeQUIC(ctx, m)
 	}
 
-	if err != nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		// If we're unable to exchange messages, make sure the connection is
 		// closed and signal about an internal error.
 		doq.closeConnWithError(err)
@@ -171,8 +171,16 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 		return nil, err
 	}
 
+	stopCancel := context.AfterFunc(ctx, func() {
+		stream.CancelRead(quic.StreamErrorCode(QUICCodeNoError))
+		stream.CancelWrite(quic.StreamErrorCode(QUICCodeNoError))
+	})
+	defer stopCancel()
+
 	_, err = stream.Write(AddPrefix(buf))
 	if err != nil {
+		stream.CancelRead(quic.StreamErrorCode(QUICCodeNoError))
+		stream.CancelWrite(quic.StreamErrorCode(QUICCodeNoError))
 		return nil, fmt.Errorf("failed to write to a QUIC stream: %w", err)
 	}
 
@@ -182,7 +190,11 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	// write-direction of the stream, but does not prevent reading from it.
 	_ = stream.Close()
 
-	return doq.readMsg(ctx, stream)
+	resp, err = doq.readMsg(ctx, stream)
+	if err != nil {
+		stream.CancelRead(quic.StreamErrorCode(QUICCodeNoError))
+	}
+	return resp, err
 }
 
 // AddPrefix adds a 2-byte prefix with the DNS message length.

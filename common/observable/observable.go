@@ -39,12 +39,16 @@ func (o *Observable[T]) close() {
 }
 
 func (o *Observable[T]) Subscribe() (Subscription[T], error) {
+	return o.SubscribeFiltered(nil)
+}
+
+func (o *Observable[T]) SubscribeFiltered(filter func(T) bool) (Subscription[T], error) {
 	o.mux.Lock()
 	defer o.mux.Unlock()
 	if o.done {
 		return nil, errors.New("observable is closed")
 	}
-	subscriber := newSubscriber[T]()
+	subscriber := newSubscriber[T](filter)
 	o.listener[subscriber.Out()] = subscriber
 	o.subCount.Add(1)
 	return subscriber.Out(), nil

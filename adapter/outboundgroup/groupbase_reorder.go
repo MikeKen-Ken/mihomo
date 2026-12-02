@@ -45,6 +45,12 @@ func (gb *GroupBase) ReorderCachedProxies(orderedNames []string) {
 	copy(reordered, gb.providerProxies)
 	gb.sortRuntimeOrder(reordered)
 	gb.providerProxies = reordered
+	versionsCopy := make([]uint32, len(gb.providerVersions))
+	copy(versionsCopy, gb.providerVersions)
+	gb.proxySnapshot.Store(&proxyCacheSnapshot{
+		versions: versionsCopy,
+		proxies:  reordered,
+	})
 }
 
 // Caller holds getProxiesMutex. Retain the runtime order across provider updates.

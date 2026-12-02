@@ -19,9 +19,10 @@ type packetSender struct {
 	ch     chan C.PacketAdapter
 
 	// destination NAT mapping
-	originToTarget map[string]netip.Addr
-	targetToOrigin map[netip.Addr]netip.Addr
-	mappingMutex   sync.RWMutex
+	originIPToTarget   map[netip.Addr]netip.Addr
+	originHostToTarget map[string]netip.Addr
+	targetToOrigin     map[netip.Addr]netip.Addr
+	mappingMutex       sync.RWMutex
 }
 
 // newPacketSender return a chan based C.PacketSender
@@ -34,19 +35,26 @@ func newPacketSender() C.PacketSender {
 		cancel: cancel,
 		ch:     ch,
 
-		originToTarget: make(map[string]netip.Addr),
-		targetToOrigin: make(map[netip.Addr]netip.Addr),
+		originIPToTarget:   make(map[netip.Addr]netip.Addr),
+		originHostToTarget: make(map[string]netip.Addr),
+		targetToOrigin:     make(map[netip.Addr]netip.Addr),
 	}
 }
 
 func (s *packetSender) AddMapping(originMetadata *C.Metadata, metadata *C.Metadata) {
 	s.mappingMutex.Lock()
 	defer s.mappingMutex.Unlock()
-	originKey := originMetadata.String()
 	originAddr := originMetadata.DstIP
 	targetAddr := metadata.DstIP
-	if addr := s.originToTarget[originKey]; !addr.IsValid() { // overwrite only if the record is illegal
-		s.originToTarget[originKey] = targetAddr
+	if originMetadata.Host == "" {
+		if addr := s.originIPToTarget[originAddr]; !addr.IsValid() {
+			s.originIPToTarget[originAddr] = targetAddr
+		}
+	} else {
+		originKey := originMetadata.Host
+		if addr := s.originHostToTarget[originKey]; !addr.IsValid() { // overwrite only if the record is illegal
+			s.originHostToTarget[originKey] = targetAddr
+		}
 	}
 	if addr := s.targetToOrigin[targetAddr]; !addr.IsValid() { // overwrite only if the record is illegal
 		s.targetToOrigin[targetAddr] = originAddr
@@ -69,7 +77,12 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 	var addr *net.UDPAddr
 
 	s.mappingMutex.RLock()
-	targetAddr := s.originToTarget[metadata.String()]
+	var targetAddr netip.Addr
+	if metadata.Host == "" {
+		targetAddr = s.originIPToTarget[metadata.DstIP]
+	} else {
+		targetAddr = s.originHostToTarget[metadata.Host]
+	}
 	s.mappingMutex.RUnlock()
 
 	if targetAddr.IsValid() {
@@ -80,7 +93,10 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 		originMetadata := metadata  // save origin metadata
 		metadata = metadata.Clone() // don't modify PacketAdapter's metadata
 
-		_ = preHandleMetadata(metadata) // error was pre-checked
+		if err := preHandleMetadata(metadata); err != nil {
+			log.Debugln("[UDP] Metadata preprocessing failed: %s", err)
+			return
+		}
 		metadata = metadata.Pure()
 		if metadata.Host != "" {
 			// TODO: ResolveUDP may take a long time to block the Process loop

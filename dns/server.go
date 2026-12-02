@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"net"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/sockopt"
@@ -19,15 +20,27 @@ var (
 	dnsDefaultTTL uint32 = 600
 )
 
+type serviceHolder struct {
+	service resolver.Service
+}
+
 type Server struct {
-	service   resolver.Service
+	service   atomic.Pointer[serviceHolder]
 	tcpServer *D.Server
 	udpServer *D.Server
 }
 
 // ServeDNS implement D.Handler ServeDNS
 func (s *Server) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	msg, err := s.service.ServeMsg(context.Background(), r)
+	holder := s.service.Load()
+	if holder == nil || holder.service == nil {
+		m := new(D.Msg)
+		m.SetRcode(r, D.RcodeServerFailure)
+		// does not matter if this write fails
+		w.WriteMsg(m)
+		return
+	}
+	msg, err := holder.service.ServeMsg(context.Background(), r)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(r, D.RcodeServerFailure)
@@ -40,7 +53,11 @@ func (s *Server) ServeDNS(w D.ResponseWriter, r *D.Msg) {
 }
 
 func (s *Server) SetService(service resolver.Service) {
-	s.service = service
+	if service == nil {
+		s.service.Store(nil)
+		return
+	}
+	s.service.Store(&serviceHolder{service: service})
 }
 
 func ReCreateServer(addr string, service resolver.Service) {
@@ -59,7 +76,7 @@ func ReCreateServer(addr string, service resolver.Service) {
 		server.udpServer = nil
 	}
 
-	server.service = nil
+	server.SetService(nil)
 	address = ""
 
 	if addr == "" || service == nil {
@@ -79,7 +96,9 @@ func ReCreateServer(addr string, service resolver.Service) {
 	}
 
 	address = addr
-	server = &Server{service: service}
+	s := &Server{}
+	s.SetService(service)
+	server = s
 
 	go func() {
 		p, err := inbound.ListenPacket("udp", addr)

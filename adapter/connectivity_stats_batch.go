@@ -55,9 +55,18 @@ func (w *desktopStatsBatchWriter) recordAsync(sample desktopStatsSample) {
 }
 
 func runDesktopStatsBatches(requests <-chan desktopStatsRequest, persist func([]desktopStatsSample)) {
+	timer := time.NewTimer(desktopStatsBatchWindow)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
 	for first := range requests {
 		batch := []desktopStatsRequest{first}
-		timer := time.NewTimer(desktopStatsBatchWindow)
+		timer.Reset(desktopStatsBatchWindow)
 	collect:
 		for len(batch) < desktopStatsBatchLimit {
 			select {
@@ -70,7 +79,12 @@ func runDesktopStatsBatches(requests <-chan desktopStatsRequest, persist func([]
 				break collect
 			}
 		}
-		timer.Stop()
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
 		samples := make([]desktopStatsSample, len(batch))
 		for i, request := range batch {
 			samples[i] = request.sample

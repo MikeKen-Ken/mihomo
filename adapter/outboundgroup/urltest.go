@@ -231,8 +231,8 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			}
 
 		}
-		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
+		// tolerance (cast to int so uint16 0xffff + tolerance never wraps modulo 65536)
+		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || int(u.fastNode.LastDelayForTestUrl(u.testUrl)) > int(fast.LastDelayForTestUrl(u.testUrl))+int(u.tolerance) {
 			u.fastNode = fast
 		}
 		result := u.fastNode

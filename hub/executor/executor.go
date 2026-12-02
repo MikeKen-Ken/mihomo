@@ -134,11 +134,37 @@ func ApplyConfig(cfg *config.Config, force bool) {
 func ApplyRulesOnly(cfg *config.Config) {
 	mux.Lock()
 	defer mux.Unlock()
-	providers := tunnel.RuleProviders()
-	if len(providers) == 0 {
-		providers = cfg.RuleProviders
+	existing := tunnel.RuleProviders()
+	merged := make(map[string]P.RuleProvider, len(cfg.RuleProviders))
+	var toLoad map[string]P.RuleProvider
+	for name, pv := range cfg.RuleProviders {
+		if prev, ok := existing[name]; ok {
+			merged[name] = prev
+			continue
+		}
+		merged[name] = pv
+		if toLoad == nil {
+			toLoad = make(map[string]P.RuleProvider)
+		}
+		toLoad[name] = pv
 	}
-	updateRules(cfg.Rules, cfg.SubRules, providers)
+	if len(toLoad) > 0 {
+		loadProvider(toLoad)
+	}
+	updateRules(cfg.Rules, cfg.SubRules, merged)
+	if cfg.DNS != nil && makeDNSStateKey(cfg.DNS, cfg.General.IPv6) != lastDNSStateKey {
+		prevStatus := tunnel.Status()
+		tunnel.OnSuspend()
+		defer func() {
+			switch prevStatus {
+			case tunnel.Running:
+				tunnel.OnRunning()
+			case tunnel.Inner:
+				tunnel.OnInnerLoading()
+			}
+		}()
+		updateDNS(cfg.DNS, cfg.General.IPv6)
+	}
 	log.Infoln("Rules updated without full config reload")
 }
 
@@ -259,7 +285,8 @@ func updateNTP(c *config.NTP) {
 
 func updateDNS(c *config.DNS, generalIPv6 bool) {
 	dnsStateKey := makeDNSStateKey(c, generalIPv6)
-	if lastDNSStateKey != "" && lastDNSStateKey != dnsStateKey {
+	dnsChanged := lastDNSStateKey != "" && lastDNSStateKey != dnsStateKey
+	if dnsChanged {
 		// A changed DNS/Fake-IP contract makes existing fake addresses and
 		// UDP NAT state unsafe to reuse. Close old flows before replacing the
 		// resolver and clear the persistent mapping/cache state.
@@ -312,6 +339,10 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	// reuse cache of old host mapper
 	if old := resolver.DefaultHostMapper; old != nil {
 		m.PatchFrom(old.(*dns.ResolverEnhancer))
+	} else if dnsChanged {
+		if err := m.FlushFakeIP(); err != nil {
+			log.Warnln("[DNS] Failed to clear mappings after DNS re-enable: %s", err)
+		}
 	}
 
 	s := dns.NewService(r, m)

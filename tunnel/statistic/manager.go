@@ -13,13 +13,14 @@ var DefaultManager *Manager
 
 func init() {
 	DefaultManager = &Manager{
-		uploadTemp:    atomic.NewInt64(0),
-		downloadTemp:  atomic.NewInt64(0),
-		uploadBlip:    atomic.NewInt64(0),
-		downloadBlip:  atomic.NewInt64(0),
-		uploadTotal:   atomic.NewInt64(0),
-		downloadTotal: atomic.NewInt64(0),
-		pid:           int32(os.Getpid()),
+		uploadTemp:     atomic.NewInt64(0),
+		downloadTemp:   atomic.NewInt64(0),
+		uploadBlip:     atomic.NewInt64(0),
+		downloadBlip:   atomic.NewInt64(0),
+		uploadTotal:    atomic.NewInt64(0),
+		downloadTotal:  atomic.NewInt64(0),
+		coarseUnixNano: atomic.NewInt64(time.Now().UnixNano()),
+		pid:            int32(os.Getpid()),
 	}
 
 	go DefaultManager.handle()
@@ -28,25 +29,41 @@ func init() {
 type Manager struct {
 	connections      xsync.Map[string, Tracker]
 	leafDownCounters xsync.Map[string, *atomic.Int64]
+	activeCount      atomic.Int64
 	uploadTemp       atomic.Int64
 	downloadTemp     atomic.Int64
 	uploadBlip       atomic.Int64
 	downloadBlip     atomic.Int64
 	uploadTotal      atomic.Int64
 	downloadTotal    atomic.Int64
+	coarseUnixNano   atomic.Int64
 	pid              int32
 	memory           atomic.Uint64
 }
 
 func (m *Manager) Join(c Tracker) {
+	if _, loaded := m.connections.LoadOrStore(c.ID(), c); !loaded {
+		m.activeCount.Add(1)
+		return
+	}
 	m.connections.Store(c.ID(), c)
 }
 
 func (m *Manager) Leave(c Tracker) {
-	if info := c.Info(); info != nil {
-		recordRecentClosedIfNeeded(info)
+	if _, loaded := m.connections.LoadAndDelete(c.ID()); loaded {
+		m.activeCount.Add(-1)
+		if info := c.Info(); info != nil {
+			recordRecentClosedIfNeeded(info)
+		}
 	}
-	m.connections.Delete(c.ID())
+}
+
+func (m *Manager) ActiveCount() int {
+	n := m.activeCount.Load()
+	if n < 0 {
+		return 0
+	}
+	return int(n)
 }
 
 func (m *Manager) Get(id string) (c Tracker) {
@@ -230,11 +247,25 @@ func (m *Manager) ResetStatistic() {
 	m.downloadTotal.Store(0)
 }
 
+// CoarseUnixNano returns a cached UnixNano timestamp updated once per second by handle().
+func (m *Manager) CoarseUnixNano() int64 {
+	if m == nil {
+		return time.Now().UnixNano()
+	}
+	if v := m.coarseUnixNano.Load(); v != 0 {
+		return v
+	}
+	now := time.Now().UnixNano()
+	m.coarseUnixNano.CompareAndSwap(0, now)
+	return m.coarseUnixNano.Load()
+}
+
 func (m *Manager) handle() {
 	ticker := time.NewTicker(time.Second)
 	bursts := make(map[string]*leafBurstState)
 
 	for range ticker.C {
+		m.coarseUnixNano.Store(time.Now().UnixNano())
 		m.uploadBlip.Store(m.uploadTemp.Swap(0))
 		m.downloadBlip.Store(m.downloadTemp.Swap(0))
 		m.sampleLeafThroughput(bursts)

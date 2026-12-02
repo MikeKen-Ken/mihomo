@@ -224,3 +224,160 @@ func TestDesktopStatsPassiveThroughputAsymmetricEWMA(t *testing.T) {
 		t.Fatalf("expected stale reset & cap 500000, got %+v", entry)
 	}
 }
+
+func TestDesktopStatsPruneClearsStaleThroughputAndInvalidCf(t *testing.T) {
+	statsTestHome(t)
+	now := time.Now()
+	today := desktopTodayKey(now)
+	desktopStatsCache = map[string]desktopProxyEntry{
+		"node": {
+			Days:                map[string]desktopDayCounts{today: {Success: 2, DelaySum: 200}},
+			LastSuccessAt:       500,
+			LastFailureAt:       400,
+			ConsecutiveFailures: 3,
+			ThroughputKbps:      15_000,
+			ThroughputSamples:   4,
+			ThroughputUpdatedAt: now.Add(-31 * 24 * time.Hour).Unix(),
+		},
+	}
+	desktopPruneExpiredEntries(now)
+	got := desktopStatsCache["node"]
+	if got.ConsecutiveFailures != 0 {
+		t.Fatalf("expected cf=0 when ls>lf, got %d", got.ConsecutiveFailures)
+	}
+	if got.ThroughputKbps != 0 || got.ThroughputSamples != 0 || got.ThroughputUpdatedAt != 0 {
+		t.Fatalf("expected stale throughput cleared, got %+v", got)
+	}
+}
+
+func TestDesktopStatsPreSanitizeAndThroughputOnlyAndCorruptFileSafety(t *testing.T) {
+	statsTestHome(t)
+	now := time.Now()
+	today := desktopTodayKey(now)
+	futureDay := now.AddDate(0, 0, 5).Format("2006-01-02")
+
+	// 1) Invalid pre-existing cf (ls>lf) + malformed/future/negative day keys before a new failure
+	seed := map[string]any{
+		"v": 2,
+		"data": map[string]any{
+			"node": map[string]any{
+				"days": map[string]any{
+					today:       map[string]any{"s": -3, "f": 1, "ds": 100},
+					futureDay:   map[string]any{"s": 10},
+					"not-a-day": map[string]any{"s": 5},
+				},
+				"ls": now.Unix() - 10,
+				"lf": now.Unix() - 100,
+				"cf": 3,
+			},
+		},
+	}
+	rawSeed, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(desktopStatsPath(), rawSeed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "node", delay: 0, timeout: 5000, success: false, at: now},
+	})
+	got := desktopStatsCache["node"]
+	if got.ConsecutiveFailures != 1 {
+		t.Fatalf("expected pre-sanitized cf=0 then +1 => 1, got %d", got.ConsecutiveFailures)
+	}
+	if _, ok := got.Days[futureDay]; ok {
+		t.Fatal("future day should be pruned")
+	}
+	if _, ok := got.Days["not-a-day"]; ok {
+		t.Fatal("malformed day key should be pruned")
+	}
+	if got.Days[today].Success != 0 || got.Days[today].Failure != 2 {
+		t.Fatalf("expected clamped s=0, f=2, got %+v", got.Days[today])
+	}
+
+	// 2) Throughput-only node (no Days) must survive persistDesktopStatsBatch
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "tp-only", throughputKbps: 18_000, at: now},
+	})
+	tpOnly, ok := desktopStatsCache["tp-only"]
+	if !ok || tpOnly.ThroughputKbps != 18_000 || tpOnly.ThroughputSamples != 1 {
+		t.Fatalf("expected throughput-only entry to persist, got ok=%v entry=%+v", ok, tpOnly)
+	}
+
+	// 3) Corrupted stats file must NOT be overwritten on batch persist
+	corrupt := []byte("{not-json")
+	if err := os.WriteFile(desktopStatsPath(), corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "node", delay: 50, timeout: 5000, success: true, at: now},
+	})
+	afterCorrupt, err := os.ReadFile(desktopStatsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterCorrupt) != string(corrupt) {
+		t.Fatalf("expected corrupt file to be preserved untouched, got %q", string(afterCorrupt))
+	}
+}
+
+func TestDesktopStatsThroughputOnlySerializesEmptyDaysAndMalformedV2Preserved(t *testing.T) {
+	statsTestHome(t)
+	now := time.Now()
+
+	// 1) Throughput-only entry must emit "days":{} (never "days":null)
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "tp-only", throughputKbps: 12_000, at: now},
+	})
+	rawBytes, err := os.ReadFile(desktopStatsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rawBytes, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	dataMap, ok := parsed["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected data object, got %T", parsed["data"])
+	}
+	entryMap, ok := dataMap["tp-only"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected tp-only entry, got %T", dataMap["tp-only"])
+	}
+	daysVal, exists := entryMap["days"]
+	if !exists || daysVal == nil {
+		t.Fatalf("expected non-null days object, got exists=%v val=%v (raw=%s)", exists, daysVal, string(rawBytes))
+	}
+	if _, isMap := daysVal.(map[string]any); !isMap {
+		t.Fatalf("expected days to be JSON object, got %T", daysVal)
+	}
+
+	// 2) Malformed v2 / envelope-like / empty-legacy JSON must return ok=false and NOT be wiped
+	cases := [][]byte{
+		[]byte(`{"v":2,"data":"not-a-map"}`),
+		[]byte(`{"data":{"node":{"days":{}}},"_sync":{}}`),
+		[]byte(`{"_sync":{"resetWatermarks":{}}}`),
+		[]byte(`{}`),
+	}
+	for i, malformed := range cases {
+		if err := os.WriteFile(desktopStatsPath(), malformed, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := desktopLoadStatsFromDiskChecked(); ok {
+			t.Fatalf("case %d: expected ok=false for malformed JSON %s", i, string(malformed))
+		}
+		persistDesktopStatsBatch([]desktopStatsSample{
+			{name: "node", delay: 50, timeout: 5000, success: true, at: now},
+		})
+		after, err := os.ReadFile(desktopStatsPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(malformed) {
+			t.Fatalf("case %d: expected malformed file %q to be preserved, got %q", i, string(malformed), string(after))
+		}
+	}
+}

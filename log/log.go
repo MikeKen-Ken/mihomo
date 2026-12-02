@@ -3,6 +3,7 @@ package log
 import (
 	"fmt"
 	"os"
+	"sync"
 	stdAtomic "sync/atomic"
 
 	"github.com/metacubex/mihomo/common/observable"
@@ -11,9 +12,12 @@ import (
 )
 
 var (
-	logCh  = make(chan Event, 256)
-	source = observable.NewObservable[Event](logCh)
-	level  stdAtomic.Int32
+	logCh          = make(chan Event, 256)
+	source         = observable.NewObservable[Event](logCh)
+	level          stdAtomic.Int32
+	debugSubMu     sync.Mutex
+	debugSubCount  stdAtomic.Int32
+	debugSubLookup = map[observable.Subscription[Event]]bool{}
 )
 
 func init() {
@@ -75,8 +79,12 @@ func Errorln(format string, v ...any) {
 	print(event)
 }
 
+func DebugEnabled() bool {
+	return Level() <= DEBUG || debugSubCount.Load() > 0
+}
+
 func Debugln(format string, v ...any) {
-	if Level() > DEBUG && !source.HasSubscribers() {
+	if !DebugEnabled() {
 		return
 	}
 	event := newLog(DEBUG, format, v...)
@@ -89,11 +97,47 @@ func Fatalln(format string, v ...any) {
 }
 
 func Subscribe() observable.Subscription[Event] {
-	sub, _ := source.Subscribe()
+	return SubscribeWithLevel(DEBUG)
+}
+
+func SubscribeWithLevel(minLevel LogLevel) observable.Subscription[Event] {
+	sub, _ := source.SubscribeFiltered(func(ev Event) bool {
+		return ev.LogLevel >= minLevel
+	})
+	if minLevel <= DEBUG && sub != nil {
+		debugSubMu.Lock()
+		debugSubLookup[sub] = true
+		debugSubCount.Add(1)
+		debugSubMu.Unlock()
+	}
+	return sub
+}
+
+// SubscribeDynamic follows global log.Level() without admitting DEBUG events into the
+// 200-item subscriber buffer when log.Level() > DEBUG.
+func SubscribeDynamic() observable.Subscription[Event] {
+	return SubscribeDynamicFiltered(nil)
+}
+
+// SubscribeDynamicFiltered subscribes dynamically without flipping DebugEnabled(),
+// allowing extra non-debug events matched by extraFilter (e.g. "[APP]" logs).
+func SubscribeDynamicFiltered(extraFilter func(Event) bool) observable.Subscription[Event] {
+	sub, _ := source.SubscribeFiltered(func(ev Event) bool {
+		if ev.LogLevel >= Level() {
+			return true
+		}
+		return extraFilter != nil && extraFilter(ev)
+	})
 	return sub
 }
 
 func UnSubscribe(sub observable.Subscription[Event]) {
+	debugSubMu.Lock()
+	if debugSubLookup[sub] {
+		delete(debugSubLookup, sub)
+		debugSubCount.Add(-1)
+	}
+	debugSubMu.Unlock()
 	source.UnSubscribe(sub)
 }
 

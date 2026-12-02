@@ -33,13 +33,13 @@ func (h *ResolverEnhancer) IsExistFakeIP(ip netip.Addr) bool {
 		return false
 	}
 
-	if pool := h.fakeIPPool; pool != nil {
+	if pool := h.fakeIPPool; pool != nil && pool.IPNet().Contains(ip) {
 		if pool.Exist(ip) {
 			return true
 		}
 	}
 
-	if pool6 := h.fakeIPPool6; pool6 != nil {
+	if pool6 := h.fakeIPPool6; pool6 != nil && pool6.IPNet().Contains(ip) {
 		if pool6.Exist(ip) {
 			return true
 		}
@@ -89,13 +89,13 @@ func (h *ResolverEnhancer) IsFakeBroadcastIP(ip netip.Addr) bool {
 }
 
 func (h *ResolverEnhancer) FindHostByIP(ip netip.Addr) (string, bool) {
-	if pool := h.fakeIPPool; pool != nil {
+	if pool := h.fakeIPPool; pool != nil && pool.IPNet().Contains(ip) {
 		if host, existed := pool.LookBack(ip); existed {
 			return host, true
 		}
 	}
 
-	if pool6 := h.fakeIPPool6; pool6 != nil {
+	if pool6 := h.fakeIPPool6; pool6 != nil && pool6.IPNet().Contains(ip) {
 		if host, existed := pool6.LookBack(ip); existed {
 			return host, true
 		}
@@ -111,6 +111,14 @@ func (h *ResolverEnhancer) FindHostByIP(ip netip.Addr) (string, bool) {
 }
 
 func (h *ResolverEnhancer) InsertHostByIP(ip netip.Addr, host string) {
+	if pool := h.fakeIPPool; pool != nil && pool.IPNet().Contains(ip) {
+		pool.Record(ip, host)
+		return
+	}
+	if pool6 := h.fakeIPPool6; pool6 != nil && pool6.IPNet().Contains(ip) {
+		pool6.Record(ip, host)
+		return
+	}
 	if mapping := h.mapping; mapping != nil {
 		h.mapping.Set(ip, host)
 	}

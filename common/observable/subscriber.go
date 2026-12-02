@@ -8,10 +8,14 @@ type Subscription[T any] <-chan T
 
 type Subscriber[T any] struct {
 	buffer chan T
+	filter func(T) bool
 	once   sync.Once
 }
 
 func (s *Subscriber[T]) Emit(item T) {
+	if s.filter != nil && !s.filter(item) {
+		return
+	}
 	select {
 	case s.buffer <- item:
 	default:
@@ -28,9 +32,10 @@ func (s *Subscriber[T]) Close() {
 	})
 }
 
-func newSubscriber[T any]() *Subscriber[T] {
+func newSubscriber[T any](filter func(T) bool) *Subscriber[T] {
 	sub := &Subscriber[T]{
 		buffer: make(chan T, 200),
+		filter: filter,
 	}
 	return sub
 }

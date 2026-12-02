@@ -382,6 +382,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -428,6 +429,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -511,6 +513,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -519,7 +522,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ch := make(chan log.Event, 1024)
-	sub := log.Subscribe()
+	sub := log.SubscribeWithLevel(level)
 	defer log.UnSubscribe(sub)
 	buf := &bytes.Buffer{}
 

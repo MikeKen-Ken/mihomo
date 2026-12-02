@@ -327,3 +327,84 @@ func TestPool_LookupRepairsStaleForwardMapping(t *testing.T) {
 	assert.Equal(t, "foo.com", back)
 	assert.NotEqual(t, ip, repaired)
 }
+
+func TestPool_RecordNonEvictionAndBoundaryRejection(t *testing.T) {
+	ipnet := netip.MustParsePrefix("192.168.0.0/28")
+	pools, tempfile, err := createPools(Options{
+		IPNet: ipnet,
+		Size:  16,
+	})
+	assert.Nil(t, err)
+	defer os.Remove(tempfile)
+
+	for _, pool := range pools {
+		// Gateway, broadcast, and out-of-range IPs must be rejected.
+		pool.Record(pool.Gateway(), "gw.com")
+		pool.Record(pool.Broadcast(), "bc.com")
+		pool.Record(netip.MustParseAddr("10.0.0.1"), "outside.com")
+		assert.False(t, pool.Exist(pool.Gateway()))
+		assert.False(t, pool.Exist(pool.Broadcast()))
+		_, okGW := pool.LookBack(pool.Gateway())
+		_, okBC := pool.LookBack(pool.Broadcast())
+		assert.False(t, okGW)
+		assert.False(t, okBC)
+
+		// Record the first two allocatable IPs ahead of offset; subsequent Lookup must skip them without evicting.
+		first := netip.AddrFrom4([4]byte{192, 168, 0, 4})
+		second := netip.AddrFrom4([4]byte{192, 168, 0, 5})
+		pool.Record(first, "recorded1.com")
+		pool.Record(second, "recorded2.com")
+
+		allocated := pool.Lookup("fresh.com")
+		assert.NotEqual(t, first, allocated)
+		assert.NotEqual(t, second, allocated)
+		assert.Equal(t, first, pool.Lookup("recorded1.com"))
+		assert.Equal(t, second, pool.Lookup("recorded2.com"))
+
+		back1, ok1 := pool.LookBack(first)
+		back2, ok2 := pool.LookBack(second)
+		assert.True(t, ok1)
+		assert.True(t, ok2)
+		assert.Equal(t, "recorded1.com", back1)
+		assert.Equal(t, "recorded2.com", back2)
+
+		// Re-recording an existing IP with a new host cleans up the prior host, and vice versa.
+		pool.Record(first, "recorded2.com")
+		_, oldHostExists := pool.store.GetByHost("recorded1.com")
+		assert.False(t, oldHostExists)
+		_, oldIPExists := pool.LookBack(second)
+		assert.False(t, oldIPExists)
+		assert.Equal(t, first, pool.Lookup("recorded2.com"))
+		backNew, okNew := pool.LookBack(first)
+		assert.True(t, okNew)
+		assert.Equal(t, "recorded2.com", backNew)
+	}
+}
+
+func TestPool_DropStaleMappingPreservesLiveHost(t *testing.T) {
+	ipnet := netip.MustParsePrefix("192.168.0.0/28")
+	pools, tempfile, err := createPools(Options{
+		IPNet: ipnet,
+		Size:  16,
+	})
+	assert.Nil(t, err)
+	defer os.Remove(tempfile)
+
+	for _, pool := range pools {
+		sharedIP := pool.Lookup("live.com")
+		// Simulate stale forward mapping from stale.com -> sharedIP while sharedIP belongs to live.com.
+		pool.store.PutByHost("stale.com", sharedIP)
+
+		reallocated := pool.Lookup("stale.com")
+		assert.NotEqual(t, sharedIP, reallocated)
+
+		backLive, okLive := pool.LookBack(sharedIP)
+		assert.True(t, okLive)
+		assert.Equal(t, "live.com", backLive)
+		assert.Equal(t, sharedIP, pool.Lookup("live.com"))
+
+		backStale, okStale := pool.LookBack(reallocated)
+		assert.True(t, okStale)
+		assert.Equal(t, "stale.com", backStale)
+	}
+}

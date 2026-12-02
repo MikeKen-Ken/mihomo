@@ -71,9 +71,12 @@ func (m *Manager) sampleLeafThroughput(bursts map[string]*leafBurstState) {
 		return
 	}
 	observer := getThroughputObserver()
-	m.leafDownCounters.Range(func(proxyName string, counter *atomic.Int64) bool {
-		b := counter.Swap(0)
+	m.leafDownCounters.RangeRelaxed(func(proxyName string, counter *atomic.Int64) bool {
 		state := bursts[proxyName]
+		if state == nil && counter.Load() == 0 {
+			return true
+		}
+		b := counter.Swap(0)
 		if b >= throughputMinActiveBytesPerSec {
 			if state == nil {
 				state = &leafBurstState{}

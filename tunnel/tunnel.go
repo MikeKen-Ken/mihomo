@@ -36,6 +36,17 @@ const (
 	senderCapacity = 128 // chan capacity of PacketSender
 )
 
+type rulesSnapshot struct {
+	rules         []C.Rule
+	subRules      map[string][]C.Rule
+	ruleProviders map[string]P.RuleProvider
+}
+
+type proxiesSnapshot struct {
+	proxies   map[string]C.Proxy
+	providers map[string]P.ProxyProvider
+}
+
 var (
 	status        = atomic.NewInt32Enum(Suspend)
 	udpInit       sync.Once
@@ -47,6 +58,9 @@ var (
 	proxies       = make(map[string]C.Proxy)
 	providers     map[string]P.ProxyProvider
 	ruleProviders map[string]P.RuleProvider
+	rulesSnap     syncatomic.Pointer[rulesSnapshot]
+	proxiesSnap   syncatomic.Pointer[proxiesSnapshot]
+	listenersSnap syncatomic.Pointer[map[string]C.InboundListener]
 	configMux     sync.RWMutex
 
 	// for compatibility, lazy init
@@ -56,7 +70,7 @@ var (
 	udpInOnce sync.Once
 
 	// Outbound Rule
-	mode = Rule
+	mode = atomic.NewInt32Enum(Rule)
 
 	// default timeout for UDP session
 	udpTimeout = 60 * time.Second
@@ -86,6 +100,11 @@ var Tunnel = tunnel{}
 var _ C.Tunnel = Tunnel
 var _ P.Tunnel = Tunnel
 var _ proxydialer.Tunnel = Tunnel
+
+func init() {
+	proxiesSnap.Store(&proxiesSnapshot{proxies: proxies})
+	listenersSnap.Store(&listeners)
+}
 
 func (t tunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
 	connCtx := icontext.NewConnContext(conn, metadata)
@@ -127,15 +146,15 @@ func (t tunnel) NatTable() C.NatTable {
 }
 
 func (t tunnel) Proxies() map[string]C.Proxy {
-	return proxies
+	return Proxies()
 }
 
 func (t tunnel) Providers() map[string]P.ProxyProvider {
-	return providers
+	return Providers()
 }
 
 func (t tunnel) RuleProviders() map[string]P.RuleProvider {
-	return ruleProviders
+	return RuleProviders()
 }
 
 func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
@@ -168,15 +187,18 @@ func CloseAllConnections() {
 }
 
 func SetSniffing(b bool) {
+	configMux.Lock()
 	if snifferDispatcher.Enable() {
-		configMux.Lock()
 		sniffingEnable = b
-		configMux.Unlock()
 	}
+	configMux.Unlock()
 }
 
 func IsSniffing() bool {
-	return sniffingEnable
+	configMux.RLock()
+	enabled := sniffingEnable
+	configMux.RUnlock()
+	return enabled
 }
 
 // TCPIn return fan-in queue
@@ -214,11 +236,17 @@ func NatTable() C.NatTable {
 
 // Rules return all rules
 func Rules() []C.Rule {
-	return rules
+	if snap := rulesSnap.Load(); snap != nil {
+		return snap.rules
+	}
+	return nil
 }
 
 func Listeners() map[string]C.InboundListener {
-	return listeners
+	if snap := listenersSnap.Load(); snap != nil {
+		return *snap
+	}
+	return nil
 }
 
 // UpdateRules handle update rules
@@ -227,22 +255,36 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[strin
 	rules = newRules
 	ruleProviders = rp
 	subRules = newSubRule
+	rulesSnap.Store(&rulesSnapshot{
+		rules:         newRules,
+		subRules:      newSubRule,
+		ruleProviders: rp,
+	})
 	configMux.Unlock()
 }
 
 // Proxies return all proxies
 func Proxies() map[string]C.Proxy {
-	return proxies
+	if snap := proxiesSnap.Load(); snap != nil {
+		return snap.proxies
+	}
+	return nil
 }
 
 // Providers return all compatible providers
 func Providers() map[string]P.ProxyProvider {
-	return providers
+	if snap := proxiesSnap.Load(); snap != nil {
+		return snap.providers
+	}
+	return nil
 }
 
 // RuleProviders return all loaded rule providers
 func RuleProviders() map[string]P.RuleProvider {
-	return ruleProviders
+	if snap := rulesSnap.Load(); snap != nil {
+		return snap.ruleProviders
+	}
+	return nil
 }
 
 // UpdateProxies handle update proxies
@@ -250,6 +292,10 @@ func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.Prox
 	configMux.Lock()
 	proxies = newProxies
 	providers = newProviders
+	proxiesSnap.Store(&proxiesSnapshot{
+		proxies:   newProxies,
+		providers: newProviders,
+	})
 	configMux.Unlock()
 }
 
@@ -257,6 +303,7 @@ func UpdateListeners(newListeners map[string]C.InboundListener) {
 	configMux.Lock()
 	defer configMux.Unlock()
 	listeners = newListeners
+	listenersSnap.Store(&newListeners)
 }
 
 func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
@@ -268,12 +315,12 @@ func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
 
 // Mode return current mode
 func Mode() TunnelMode {
-	return mode
+	return mode.Load()
 }
 
 // SetMode change the mode of tunnel
 func SetMode(m TunnelMode) {
-	mode = m
+	mode.Store(m)
 }
 
 func FindProcessMode() process.FindProcessMode {
@@ -455,7 +502,7 @@ func preHandleMetadata(metadata *C.Metadata) error {
 func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
 	if metadata.SpecialProxy != "" {
 		var exist bool
-		proxy, exist = proxies[metadata.SpecialProxy]
+		proxy, exist = Proxies()[metadata.SpecialProxy]
 		if !exist {
 			err = fmt.Errorf("proxy %s not found", metadata.SpecialProxy)
 		}
@@ -524,11 +571,14 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		helper.FindProcess = nil
 	}
 
-	switch mode {
+	currentMode := Mode()
+	currentProxies := Proxies()
+
+	switch currentMode {
 	case Direct:
-		proxy = proxies["DIRECT"]
+		proxy = currentProxies["DIRECT"]
 	case Global:
-		proxy = proxies["GLOBAL"]
+		proxy = currentProxies["GLOBAL"]
 	// Rule
 	default:
 		proxy, rule, err = match(metadata, helper)
@@ -600,10 +650,15 @@ func handleUDPConn(packet C.PacketAdapter) {
 			return
 		}
 	}
+	configMux.RLock()
+	sniffEnabled := sniffingEnable
+	dispatcher := snifferDispatcher
+	configMux.RUnlock()
+
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
 		sender := newPacketSender()
-		if sniffingEnable && snifferDispatcher.Enable() {
-			return snifferDispatcher.UDPSniff(packet, sender)
+		if sniffEnabled && dispatcher.Enable() {
+			return dispatcher.UDPSniff(packet, sender)
 		}
 		return sender
 	})
@@ -709,11 +764,15 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	conn := connCtx.Conn()
 	conn.ResetPeeked() // reset before sniffer
-	if sniffingEnable && snifferDispatcher.Enable() {
+	configMux.RLock()
+	sniffEnabled := sniffingEnable
+	dispatcher := snifferDispatcher
+	configMux.RUnlock()
+	if sniffEnabled && dispatcher.Enable() {
 		// Try to sniff a domain when `preHandleMetadata` failed, this is usually
 		// caused by a "Fake DNS record missing" error when enhanced-mode is fake-ip.
-		if snifferDispatcher.TCPSniff(conn, metadata) {
-			if resolver.IsFakeIP(fakeIP) && metadata.SniffHost != "" {
+		if dispatcher.TCPSniff(conn, metadata) {
+			if preHandleFailed && resolver.IsFakeIP(fakeIP) && metadata.SniffHost != "" {
 				metadata.Host = metadata.SniffHost
 				metadata.DstIP = netip.Addr{}
 				metadata.DNSMode = C.DNSFakeIP
@@ -839,15 +898,16 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 		return
 	}
 	// 非 CMFA：连接日志统一为「源 --> 目的 --> …」链式箭头，便于客户端解析（与 CMFA 分支风格一致）
+	currentMode := Mode()
 	switch {
 	case metadata.SpecialProxy != "":
 		log.Infoln("[%s] %s --> %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
 	case rule != nil:
 		ruleInfo := formatRuleInfo(rule, metadata)
 		log.Infoln("[%s] %s --> %s --> %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), ruleInfo, remoteConn.Chains().String())
-	case mode == Global:
+	case currentMode == Global:
 		log.Infoln("[%s] %s --> %s --> GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
-	case mode == Direct:
+	case currentMode == Direct:
 		log.Infoln("[%s] %s --> %s --> DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
 	default:
 		log.Infoln("[%s] %s --> %s --> no rule matched --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
@@ -888,6 +948,7 @@ func logMetadataCMFA(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection)
 		processPart = fmt.Sprintf(" --> %s", process)
 	}
 
+	currentMode := Mode()
 	switch {
 	case metadata.SpecialProxy != "":
 		log.Infoln("[%s] %s%s --> %s --> %s --> %s",
@@ -900,10 +961,10 @@ func logMetadataCMFA(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection)
 		}
 		log.Infoln("[%s] %s%s --> %s --> %s%s --> %s",
 			network, sourceAddr, processPart, remoteAddr, ruleType, ruleDetailPart, chains)
-	case mode == Global:
+	case currentMode == Global:
 		log.Infoln("[%s] %s%s --> %s --> global --> %s",
 			network, sourceAddr, processPart, remoteAddr, chains)
-	case mode == Direct:
+	case currentMode == Direct:
 		log.Infoln("[%s] %s%s --> %s --> direct --> %s",
 			network, sourceAddr, processPart, remoteAddr, chains)
 	default:
@@ -955,12 +1016,11 @@ func formatRuleInfoCMFA(rule C.Rule, metadata *C.Metadata) (ruleType string, rul
 }
 
 func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
-	configMux.RLock()
-	defer configMux.RUnlock()
+	currentProxies := Proxies()
 
 	for _, rule := range getRules(metadata) {
 		if matched, ada := rule.Match(metadata, helper); matched {
-			adapter, ok := proxies[ada]
+			adapter, ok := currentProxies[ada]
 			if !ok {
 				continue
 			}
@@ -987,16 +1047,20 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 		}
 	}
 
-	return proxies["DIRECT"], nil, nil
+	return currentProxies["DIRECT"], nil, nil
 }
 
 func getRules(metadata *C.Metadata) []C.Rule {
-	if sr, ok := subRules[metadata.SpecialRules]; ok {
+	snap := rulesSnap.Load()
+	if snap == nil {
+		return nil
+	}
+	if sr, ok := snap.subRules[metadata.SpecialRules]; ok {
 		log.Debugln("[Rules] Using rule set %s", metadata.SpecialRules)
 		return sr
 	} else {
 		log.Debugln("[Rules] Using default rules")
-		return rules
+		return snap.rules
 	}
 }
 

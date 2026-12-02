@@ -186,16 +186,16 @@ func (s *Selector) selectedProxy(touch bool) C.Proxy {
 		}
 	}
 
-	s.latchDefault(proxies[0].Name())
+	s.latchDefault(defaultSelected, proxies[0].Name())
 	return proxies[0]
 }
 
-func (s *Selector) latchDefault(name string) {
+func (s *Selector) latchDefault(staleDefault, name string) {
 	if name == "" || name == "COMPATIBLE" {
 		return
 	}
 	s.selectionMu.Lock()
-	if s.defaultSelected == "" {
+	if s.defaultSelected == "" || s.defaultSelected == staleDefault {
 		s.defaultSelected = name
 	}
 	s.selectionMu.Unlock()

@@ -50,6 +50,10 @@ type Resolver struct {
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	if r != nil && !r.ipv6 {
+		return r.lookupIP(ctx, host, D.TypeA)
+	}
+
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
@@ -65,15 +69,25 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
 		return
 	}
 
-	ip, open := <-ch
-	if !open {
-		return nil, resolver.ErrIPNotFound
+	select {
+	case ip, open := <-ch:
+		if !open || len(ip) == 0 {
+			if err != nil {
+				return nil, err
+			}
+			return nil, resolver.ErrIPNotFound
+		}
+		return ip, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-
-	return ip, nil
 }
 
 func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	if r != nil && !r.ipv6 {
+		return r.lookupIP(ctx, host, D.TypeA)
+	}
+
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
@@ -181,7 +195,9 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	domain := msgToDomain(m)
 	msg, expireTime, hit := getMsgFromCache(r.cache, q)
 	if hit {
-		log.Debugln("[DNS] 缓存命中 %s --> %s，过期时间 %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+		if log.DebugEnabled() {
+			log.Debugln("[DNS] 缓存命中 %s --> %s，过期时间 %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+		}
 		now := time.Now()
 		if expireTime.Before(now) {
 			setMsgTTL(msg, uint32(1)) // Continue fetch
@@ -511,6 +527,7 @@ func NewResolverFromClient(client dnsClient) *Resolver {
 
 func NewResolver(config Config) (rs Resolvers) {
 	defaultResolver := &Resolver{
+		ipv6:        config.IPv6,
 		main:        transform(config.Default, nil),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,

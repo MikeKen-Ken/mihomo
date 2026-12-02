@@ -53,6 +53,9 @@ func (sd *Dispatcher) shouldOverride(metadata *C.Metadata) bool {
 			return false
 		}
 	}
+	if resolver.IsFakeIP(metadata.DstIP) && metadata.Host == "" {
+		return true
+	}
 	if metadata.Host == "" && sd.parsePureIp {
 		return true
 	}
@@ -132,7 +135,8 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 		forceSniffer := sd.forceSniff(metadata)
 
 		dst := metadata.AddrPort()
-		if !forceSniffer {
+		useSkipList := !forceSniffer && dst.Addr().IsValid()
+		if useSkipList {
 			if count, ok := sd.skipList.Get(dst); ok && count > 5 {
 				log.Debugln("[嗅探] 因多次失败跳过嗅探[%s]", dst)
 				return false
@@ -141,7 +145,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 
 		host, overrideDest, err := sd.sniffDomain(conn, metadata)
 		if err != nil {
-			if !forceSniffer {
+			if useSkipList {
 				sd.cacheSniffFailed(metadata)
 			}
 			log.Debugln("[嗅探] 全部嗅探失败，从 [%s:%d] 到 [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
@@ -153,7 +157,9 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 			return false
 		}
 
-		sd.skipList.Delete(dst)
+		if dst.Addr().IsValid() {
+			sd.skipList.Delete(dst)
+		}
 
 		replaceDomain(metadata, host, overrideDest)
 		return true
@@ -255,6 +261,9 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 
 func (sd *Dispatcher) cacheSniffFailed(metadata *C.Metadata) {
 	dst := metadata.AddrPort()
+	if !dst.Addr().IsValid() {
+		return
+	}
 	sd.skipList.Compute(dst, func(oldValue uint8, loaded bool) (newValue uint8, delete bool) {
 		if oldValue <= 5 {
 			oldValue++

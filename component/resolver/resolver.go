@@ -157,6 +157,14 @@ func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip
 		return node.IPs, nil
 	}
 
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if DisableIPv6 && ip.Is6() {
+			return nil, ErrIPVersion
+		}
+		return []netip.Addr{ip}, nil
+	}
+
 	if r != nil && r.Invalid() {
 		if DisableIPv6 {
 			return r.LookupIPv4(ctx, host)
@@ -164,11 +172,6 @@ func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip
 		return r.LookupIP(ctx, host)
 	} else if DisableIPv6 {
 		return LookupIPv4WithResolver(ctx, host, r)
-	}
-
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		return []netip.Addr{ip}, nil
 	}
 
 	return SystemResolver.LookupIP(ctx, host)
@@ -234,14 +237,18 @@ func ClearCache() {
 	if DefaultResolver != nil {
 		go DefaultResolver.ClearCache()
 	}
-	go SystemResolver.ClearCache() // SystemResolver unneeded check nil
+	if SystemResolver != nil {
+		go SystemResolver.ClearCache()
+	}
 }
 
 func ResetConnection() {
 	if DefaultResolver != nil {
 		go DefaultResolver.ResetConnection()
 	}
-	go SystemResolver.ResetConnection() // SystemResolver unneeded check nil
+	if SystemResolver != nil {
+		go SystemResolver.ResetConnection()
+	}
 }
 
 func SortationAddr(ips []netip.Addr) (ipv4s, ipv6s []netip.Addr) {

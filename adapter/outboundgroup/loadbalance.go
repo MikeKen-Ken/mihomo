@@ -123,6 +123,8 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
 	pc, err = proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc = lb.observePacketTraffic(ctx, pc, proxy)
+	} else {
+		lb.onDialFailed(ctx, proxy.Type(), err, proxy, lb.testUrl, lb.expectedStatus, lb.healthCheck)
 	}
 	return pc, err
 }

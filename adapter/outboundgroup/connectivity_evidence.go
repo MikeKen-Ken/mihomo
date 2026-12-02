@@ -9,6 +9,7 @@ import (
 
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/networkrecovery"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 const trafficRecordThrottleNs = int64(250 * time.Millisecond)
@@ -49,7 +50,7 @@ func recordProbeHealth(proxy C.Proxy, url string, delay uint16, healthy bool) {
 func (e *trafficEvidence) record(proxy string) {
 	if !e.checkingActive.Load() {
 		if last := e.lastProxy.Load(); last != nil && *last == proxy {
-			if time.Now().UnixNano()-e.lastRecordNs.Load() < trafficRecordThrottleNs {
+			if statistic.DefaultManager.CoarseUnixNano()-e.lastRecordNs.Load() < trafficRecordThrottleNs {
 				return
 			}
 		}

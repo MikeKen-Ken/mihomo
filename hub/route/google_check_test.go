@@ -5,6 +5,7 @@ import (
 	stdhttp "net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -584,5 +585,23 @@ func TestParseGoogleCheckTimeout(t *testing.T) {
 	}
 	if got := parseGoogleCheckTimeout("5000"); got != 5000*time.Millisecond {
 		t.Fatalf("explicit timeout = %v, want 5s", got)
+	}
+}
+
+func TestClassifyPrimaryCustomURL403IsInconclusiveNotGeoBlocked(t *testing.T) {
+	spec := defaultGoogleProbeSpec()
+	spec.PrimaryURL = "https://custom.example.com/region"
+	spec.RegionRegex = regexp.MustCompile(`"region":"([A-Z]{2})"`)
+
+	res := classifyPrimaryResponse(http.StatusForbidden, spec.PrimaryURL, "Forbidden", spec)
+	if res.Status != "inconclusive" {
+		t.Fatalf("expected custom URL HTTP 403 to be inconclusive, got %+v", res)
+	}
+}
+
+func TestYouTubeCrossCheckIgnoresCountryPickerListAF(t *testing.T) {
+	body := `<html><script>var countries=[{"countryCode":"AF"},{"countryCode":"US"}];</script></html>`
+	if res, blocked := classifyYouTubeCrossCheck(http.StatusOK, "https://www.youtube.com/premium", body); blocked {
+		t.Fatalf("expected country picker list with AF not to false-block clean node, got %+v", res)
 	}
 }

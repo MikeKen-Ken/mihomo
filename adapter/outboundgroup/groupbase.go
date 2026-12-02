@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	stdAtomic "sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
@@ -66,9 +67,15 @@ type GroupBase struct {
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
+	proxySnapshot    stdAtomic.Pointer[proxyCacheSnapshot]
 	providerVersions []uint32
 	providerProxies  []C.Proxy
 	runtimeOrder     map[string]int // guarded by getProxiesMutex
+}
+
+type proxyCacheSnapshot struct {
+	versions []uint32
+	proxies  []C.Proxy
 }
 
 type GroupBaseOption struct {
@@ -160,6 +167,23 @@ func (gb *GroupBase) Touch() {
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
+	if snap := gb.proxySnapshot.Load(); snap != nil && len(snap.versions) == len(gb.providers) {
+		upToDate := true
+		for i, pd := range gb.providers {
+			if touch { // touch first
+				pd.Touch()
+			}
+			if pd.Version() != snap.versions[i] {
+				upToDate = false
+			}
+		}
+		if upToDate {
+			return snap.proxies
+		}
+		// Ensure all providers were touched if we fell back without touching earlier ones.
+		touch = false
+	}
+
 	providerVersions := make([]uint32, len(gb.providers))
 	for i, pd := range gb.providers {
 		if touch { // touch first
@@ -271,6 +295,10 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	gb.sortRuntimeOrder(proxies)
 	gb.providerVersions = providerVersions
 	gb.providerProxies = proxies
+	gb.proxySnapshot.Store(&proxyCacheSnapshot{
+		versions: providerVersions,
+		proxies:  proxies,
+	})
 
 	return proxies
 }
@@ -661,8 +689,9 @@ func (gb *GroupBase) onDialSuccess() {
 
 type postConnectFailureConn struct {
 	C.Conn
+	gb             *GroupBase
+	proxyName      string
 	callback       func(error)
-	onRead         func()
 	once           sync.Once
 	written        atomic.Bool
 	skipFirstWrite bool
@@ -679,8 +708,8 @@ func (c *postConnectFailureConn) notify(err error) {
 
 func (c *postConnectFailureConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	if n > 0 && c.onRead != nil {
-		c.onRead()
+	if n > 0 && c.gb != nil && c.proxyName != "" {
+		c.gb.traffic.record(c.proxyName)
 	}
 	c.notify(err)
 	return n, err
@@ -689,8 +718,8 @@ func (c *postConnectFailureConn) Read(b []byte) (int, error) {
 func (c *postConnectFailureConn) ReadBuffer(buffer *buf.Buffer) error {
 	before := buffer.Len()
 	err := c.Conn.ReadBuffer(buffer)
-	if buffer.Len() > before && c.onRead != nil {
-		c.onRead()
+	if buffer.Len() > before && c.gb != nil && c.proxyName != "" {
+		c.gb.traffic.record(c.proxyName)
 	}
 	c.notify(err)
 	return err
@@ -736,17 +765,26 @@ func (gb *GroupBase) observePostConnectFailure(ctx context.Context, c C.Conn, ad
 }
 
 func (gb *GroupBase) observePostConnectFailureWithCallbacks(ctx context.Context, c C.Conn, adapterType C.AdapterType, proxy C.Proxy, testURL, expectedStatus string, skipFirstWrite bool, callbacks proxyPrecheckCallbacks) C.Conn {
-	var onRead func()
-	if proxy != nil && !C.SuppressGroupOutboundFailureStats(ctx) {
-		name := proxy.Name()
-		onRead = func() { gb.traffic.record(name) }
+	if C.SuppressGroupOutboundFailureStats(ctx) {
+		return c
+	}
+	if adapterType == C.Direct || adapterType == C.Compatible || adapterType == C.Reject || adapterType == C.Pass || adapterType == C.RejectDrop {
+		return c
+	}
+	var proxyName string
+	if proxy != nil {
+		proxyName = proxy.Name()
 	}
 	return &postConnectFailureConn{
 		Conn:           c,
-		onRead:         onRead,
+		gb:             gb,
+		proxyName:      proxyName,
 		skipFirstWrite: skipFirstWrite,
 		callback: func(err error) {
-			gb.onDialFailedWithCallbacks(ctx, adapterType, err, proxy, testURL, expectedStatus, callbacks)
+			// Do not retain or inspect dial-scoped ctx after DialContext returns: callers
+			// like http.Transport cancel dialCtx immediately on dial completion, which
+			// would silence every later mid-stream reset/timeout and pin ctx values in heap.
+			gb.onDialFailedWithCallbacks(context.Background(), adapterType, err, proxy, testURL, expectedStatus, callbacks)
 		},
 	}
 }

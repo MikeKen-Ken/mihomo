@@ -221,7 +221,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			}
 			return
 		}
-		alive := err == nil
+		alive := err == nil && satisfied
 		record := C.DelayHistory{Time: time.Now()}
 		if alive {
 			record.Delay = t
@@ -239,11 +239,6 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 				alive:   atomic.NewBool(true),
 			}
 		})
-
-		if !satisfied {
-			record.Delay = 0
-			alive = false
-		}
 
 		state.alive.Store(alive)
 		state.history.Put(record)

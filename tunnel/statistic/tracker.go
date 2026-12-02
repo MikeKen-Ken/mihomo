@@ -23,6 +23,7 @@ type Tracker interface {
 
 type TrackerInfo struct {
 	UUID          uuid.UUID    `json:"id"`
+	id            string
 	Metadata      *C.Metadata  `json:"metadata"`
 	UploadTotal   atomic.Int64 `json:"upload"`
 	DownloadTotal atomic.Int64 `json:"download"`
@@ -44,6 +45,9 @@ type tcpTracker struct {
 }
 
 func (tt *tcpTracker) ID() string {
+	if tt.TrackerInfo != nil && tt.TrackerInfo.id != "" {
+		return tt.TrackerInfo.id
+	}
 	return tt.UUID.String()
 }
 
@@ -132,12 +136,14 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 
 	excl := pushToManager && chainExcludedFromTunnelTotals(conn.Chains())
 
+	id := utils.NewUUIDV4()
 	t := &tcpTracker{
 		Conn:            conn,
 		manager:         manager,
 		leafDownCounter: manager.leafCounterFor(conn.Chains()),
 		TrackerInfo: &TrackerInfo{
-			UUID:          utils.NewUUIDV4(),
+			UUID:          id,
+			id:            id.String(),
 			Start:         time.Now(),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),
@@ -178,6 +184,9 @@ type udpTracker struct {
 }
 
 func (ut *udpTracker) ID() string {
+	if ut.TrackerInfo != nil && ut.TrackerInfo.id != "" {
+		return ut.TrackerInfo.id
+	}
 	return ut.UUID.String()
 }
 
@@ -235,12 +244,14 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 
 	excl := pushToManager && chainExcludedFromTunnelTotals(conn.Chains())
 
+	id := utils.NewUUIDV4()
 	ut := &udpTracker{
 		PacketConn:      conn,
 		manager:         manager,
 		leafDownCounter: manager.leafCounterFor(conn.Chains()),
 		TrackerInfo: &TrackerInfo{
-			UUID:          utils.NewUUIDV4(),
+			UUID:          id,
+			id:            id.String(),
 			Start:         time.Now(),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),

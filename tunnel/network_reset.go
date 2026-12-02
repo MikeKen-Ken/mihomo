@@ -26,16 +26,17 @@ func ResetNetworkState() int {
 	}
 
 	adapters := make([]C.ProxyAdapter, 0, len(proxySnapshot))
-	seen := make(map[C.ProxyAdapter]struct{}, len(proxySnapshot))
+	seen := make(map[string]struct{}, len(proxySnapshot))
 	for _, proxy := range proxySnapshot {
 		if proxy == nil {
 			continue
 		}
 		adapter := proxy.Adapter()
-		if _, exists := seen[adapter]; exists {
+		name := adapter.Name()
+		if _, exists := seen[name]; exists {
 			continue
 		}
-		seen[adapter] = struct{}{}
+		seen[name] = struct{}{}
 		adapters = append(adapters, adapter)
 	}
 

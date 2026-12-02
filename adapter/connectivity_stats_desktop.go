@@ -4,6 +4,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -19,17 +20,19 @@ import (
 // 写入核心 home 下 proxy-connectivity-stats.json，供 verge 排序与 UI 读取。
 
 const (
-	desktopStatsRetentionDays           = 30
-	desktopDefaultPenaltyDelayMs        = 5000
-	desktopJitterMaxSampleDelayMs       = 10000
-	desktopMaxConsecutiveFailures       = 20
-	desktopThroughputMaxKbps      int64 = 500_000
-	desktopThroughputMaxSamples   int64 = 200
-	desktopThroughputStaleResetSecs     = 7 * 86400
-	desktopThroughputRetentionSecs      = 30 * 86400
-	desktopThroughputUpAlpha            = 0.45
-	desktopThroughputDownAlpha          = 0.15
-	desktopConnectivityStatsFile        = "proxy-connectivity-stats.json"
+	desktopStatsRetentionDays            = 30
+	desktopDefaultPenaltyDelayMs         = 5000
+	desktopJitterMaxSampleDelayMs        = 10000
+	desktopMaxConsecutiveFailures        = 20
+	desktopThroughputMaxKbps       int64 = 500_000
+	desktopThroughputMaxSamples    int64 = 200
+	desktopThroughputStaleResetSecs      = 7 * 86400
+	desktopThroughputRetentionSecs       = 30 * 86400
+	desktopThroughputUpAlpha             = 0.45
+	desktopThroughputDownAlpha           = 0.15
+	desktopMaxSafeCount            int64 = 9_007_199_254_740_991
+	desktopMaxFutureTimestampSkew  int64 = 300
+	desktopConnectivityStatsFile         = "proxy-connectivity-stats.json"
 )
 
 func init() {
@@ -79,19 +82,69 @@ func desktopCutoffDayKey(now time.Time) string {
 	return now.AddDate(0, 0, -(desktopStatsRetentionDays - 1)).Format("2006-01-02")
 }
 
+func desktopMaxAllowedDayKey(now time.Time) string {
+	return now.AddDate(0, 0, 1).Format("2006-01-02")
+}
+
+func desktopClampSafeCount(value int64) int64 {
+	if value < 0 {
+		return 0
+	}
+	if value > desktopMaxSafeCount {
+		return desktopMaxSafeCount
+	}
+	return value
+}
+
+func desktopSafeAddCount(left, right int64) int64 {
+	if left < 0 || right < 0 {
+		return desktopClampSafeCount(left)
+	}
+	if left > desktopMaxSafeCount-right {
+		return desktopMaxSafeCount
+	}
+	return left + right
+}
+
+func desktopClampTimestamp(ts, nowUnix int64) int64 {
+	if ts <= 0 {
+		return 0
+	}
+	if nowUnix > 0 && ts > nowUnix+desktopMaxFutureTimestampSkew {
+		return nowUnix
+	}
+	return ts
+}
+
 func desktopPruneDays(days map[string]desktopDayCounts, now time.Time) {
 	if len(days) == 0 {
 		return
 	}
 	cutoff := desktopCutoffDayKey(now)
-	for key := range days {
-		if key < cutoff {
+	maxDay := desktopMaxAllowedDayKey(now)
+	for key, counts := range days {
+		if _, err := time.Parse("2006-01-02", key); err != nil || key < cutoff || key > maxDay {
 			delete(days, key)
+			continue
 		}
+		sanitized := desktopDayCounts{
+			Success:          desktopClampSafeCount(counts.Success),
+			Failure:          desktopClampSafeCount(counts.Failure),
+			DelaySum:         desktopClampSafeCount(counts.DelaySum),
+			JitterSuccess:    desktopClampSafeCount(counts.JitterSuccess),
+			JitterDelaySum:   desktopClampSafeCount(counts.JitterDelaySum),
+			JitterDelaySqSum: desktopClampSafeCount(counts.JitterDelaySqSum),
+		}
+		if sanitized.Success == 0 && sanitized.Failure == 0 && sanitized.DelaySum == 0 &&
+			sanitized.JitterSuccess == 0 && sanitized.JitterDelaySum == 0 && sanitized.JitterDelaySqSum == 0 {
+			delete(days, key)
+			continue
+		}
+		days[key] = sanitized
 	}
 }
 
-// desktopPruneExpiredEntries 清理过期天键；days 已空则删除 proxy 条目。
+// desktopPruneExpiredEntries 清理过期天键与非法/过期元数据；days 与有效吞吐均为空则删除 proxy 条目。
 // 调用方须已持有 desktopStatsMu。
 func desktopPruneExpiredEntries(now time.Time) {
 	if desktopStatsCache == nil {
@@ -100,14 +153,11 @@ func desktopPruneExpiredEntries(now time.Time) {
 	nowUnix := now.Unix()
 	for name, entry := range desktopStatsCache {
 		if entry.Days == nil {
-			delete(desktopStatsCache, name)
-			continue
+			entry.Days = make(map[string]desktopDayCounts)
+		} else {
+			desktopPruneDays(entry.Days, now)
 		}
-		desktopPruneDays(entry.Days, now)
-		if len(entry.Days) == 0 {
-			delete(desktopStatsCache, name)
-			continue
-		}
+		entry.ThroughputUpdatedAt = desktopClampTimestamp(entry.ThroughputUpdatedAt, nowUnix)
 		if entry.ThroughputUpdatedAt <= 0 || entry.ThroughputKbps <= 0 || entry.ThroughputSamples <= 0 ||
 			nowUnix-entry.ThroughputUpdatedAt >= desktopThroughputRetentionSecs {
 			entry.ThroughputKbps = 0
@@ -121,28 +171,99 @@ func desktopPruneExpiredEntries(now time.Time) {
 				entry.ThroughputSamples = desktopThroughputMaxSamples
 			}
 		}
+		if len(entry.Days) == 0 && entry.ThroughputKbps <= 0 {
+			delete(desktopStatsCache, name)
+			continue
+		}
+		entry.LastSuccessAt = desktopClampTimestamp(entry.LastSuccessAt, nowUnix)
+		entry.LastFailureAt = desktopClampTimestamp(entry.LastFailureAt, nowUnix)
+		if entry.LastSuccessAt > entry.LastFailureAt || entry.ConsecutiveFailures < 0 {
+			entry.ConsecutiveFailures = 0
+		} else if entry.ConsecutiveFailures > desktopMaxConsecutiveFailures {
+			entry.ConsecutiveFailures = desktopMaxConsecutiveFailures
+		}
 		desktopStatsCache[name] = entry
 	}
 }
 
+type desktopLegacyEntry struct {
+	Success int64 `json:"success"`
+	Failure int64 `json:"failure"`
+}
+
 func desktopLoadStatsFromDisk() desktopStatsFileV2 {
+	file, _ := desktopLoadStatsFromDiskChecked()
+	return file
+}
+
+func desktopLoadStatsFromDiskChecked() (desktopStatsFileV2, bool) {
 	empty := desktopStatsFileV2{
 		V:    2,
 		Data: make(map[string]desktopProxyEntry),
 	}
 	raw, err := os.ReadFile(desktopStatsPath())
-	if err == nil && len(raw) > 0 {
-		var file desktopStatsFileV2
-		if json.Unmarshal(raw, &file) == nil && file.V == 2 && file.Data != nil {
-			return file
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return empty, true
+		}
+		log.Warnln("[connectivity-stats] read stats file failed: %v", err)
+		return empty, false
+	}
+	if len(raw) == 0 {
+		return empty, true
+	}
+	var file desktopStatsFileV2
+	if jsonErr := json.Unmarshal(raw, &file); jsonErr == nil && file.V == 2 {
+		if file.Data == nil {
+			file.Data = make(map[string]desktopProxyEntry)
+		}
+		for name, entry := range file.Data {
+			if entry.Days == nil {
+				entry.Days = make(map[string]desktopDayCounts)
+				file.Data[name] = entry
+			}
+		}
+		return file, true
+	}
+	var legacy map[string]desktopLegacyEntry
+	if legacyErr := json.Unmarshal(raw, &legacy); legacyErr == nil && legacy != nil {
+		if _, hasV := legacy["v"]; !hasV {
+			if _, hasData := legacy["data"]; !hasData {
+				if _, hasSync := legacy["_sync"]; !hasSync {
+					today := desktopTodayKey(time.Now())
+					migrated := make(map[string]desktopProxyEntry)
+					for name, entry := range legacy {
+						s := desktopClampSafeCount(entry.Success)
+						f := desktopClampSafeCount(entry.Failure)
+						if s == 0 && f == 0 {
+							continue
+						}
+						migrated[name] = desktopProxyEntry{
+							Days: map[string]desktopDayCounts{
+								today: {Success: s, Failure: f},
+							},
+						}
+					}
+					if len(migrated) > 0 {
+						return desktopStatsFileV2{V: 2, Data: migrated}, true
+					}
+				}
+			}
 		}
 	}
-	return empty
+	log.Warnln("[connectivity-stats] invalid stats file JSON; skipping destructive overwrite")
+	return empty, false
 }
 
 func desktopPersistStats() {
 	if desktopStatsCache == nil {
 		return
+	}
+	for name, entry := range desktopStatsCache {
+		if entry.Days == nil {
+			entry.Days = make(map[string]desktopDayCounts)
+			desktopStatsCache[name] = entry
+		}
 	}
 	payload := desktopStatsFileV2{
 		V:    2,
@@ -222,16 +343,24 @@ func persistDesktopStatsBatch(samples []desktopStatsSample) {
 	desktopStatsMu.Lock()
 	defer desktopStatsMu.Unlock()
 	if !withConnectivityStatsDiskLock(func() {
-		file := desktopLoadStatsFromDisk()
+		file, ok := desktopLoadStatsFromDiskChecked()
+		if !ok {
+			log.Warnln("[connectivity-stats] skipped %d sample(s) to preserve unreadable stats file", len(samples))
+			return
+		}
 		desktopStatsCache = file.Data
 		desktopStatsSync = file.Sync
 		if len(samples) == 0 {
 			return
 		}
+		now := time.Now()
+		// Sanitize loaded state before applying new samples so stale cf/timestamps
+		// cannot leak into new consecutive-failure increments.
+		desktopPruneExpiredEntries(now)
 		for _, sample := range samples {
 			applyDesktopStatsSample(sample)
 		}
-		desktopPruneExpiredEntries(time.Now())
+		desktopPruneExpiredEntries(now)
 		desktopPersistStats()
 	}) {
 		log.Warnln("[connectivity-stats] dropped %d sample(s) due to disk lock failure", len(samples))
@@ -256,6 +385,9 @@ func recordDesktopThroughput(proxyName string, kbps int64) {
 func applyDesktopStatsSample(sample desktopStatsSample) {
 	proxyName, now := sample.name, sample.at
 	entry := desktopStatsCache[proxyName]
+	if entry.Days == nil {
+		entry.Days = make(map[string]desktopDayCounts)
+	}
 	nowUnix := now.Unix()
 	if sample.throughputKbps > 0 {
 		sampleKbps := sample.throughputKbps
@@ -294,25 +426,34 @@ func applyDesktopStatsSample(sample desktopStatsSample) {
 	day := desktopTodayKey(now)
 	counts := entry.Days[day]
 	if sample.success {
-		counts.Success++
-		counts.DelaySum += int64(sample.delay)
+		counts.Success = desktopSafeAddCount(counts.Success, 1)
+		counts.DelaySum = desktopSafeAddCount(counts.DelaySum, int64(sample.delay))
 		d := int64(sample.delay)
 		if d > desktopJitterMaxSampleDelayMs {
 			d = desktopJitterMaxSampleDelayMs
 		}
-		counts.JitterSuccess++
-		counts.JitterDelaySum += d
-		counts.JitterDelaySqSum += d * d
+		counts.JitterSuccess = desktopSafeAddCount(counts.JitterSuccess, 1)
+		counts.JitterDelaySum = desktopSafeAddCount(counts.JitterDelaySum, d)
+		counts.JitterDelaySqSum = desktopSafeAddCount(counts.JitterDelaySqSum, d*d)
 		if nowUnix > entry.LastSuccessAt {
 			entry.LastSuccessAt = nowUnix
 		}
+		if entry.LastFailureAt >= entry.LastSuccessAt && entry.LastSuccessAt > 0 {
+			entry.LastFailureAt = entry.LastSuccessAt - 1
+		}
 		entry.ConsecutiveFailures = 0
 	} else {
-		counts.Failure++
+		counts.Failure = desktopSafeAddCount(counts.Failure, 1)
 		// Unified fixed failure penalty regardless of group timeout (e.g. Download-Auto 1500ms).
-		counts.DelaySum += int64(desktopDefaultPenaltyDelayMs)
+		counts.DelaySum = desktopSafeAddCount(counts.DelaySum, int64(desktopDefaultPenaltyDelayMs))
 		if nowUnix > entry.LastFailureAt {
 			entry.LastFailureAt = nowUnix
+		}
+		if entry.LastFailureAt < entry.LastSuccessAt {
+			entry.LastFailureAt = entry.LastSuccessAt
+		}
+		if entry.ConsecutiveFailures < 0 {
+			entry.ConsecutiveFailures = 0
 		}
 		if entry.ConsecutiveFailures < desktopMaxConsecutiveFailures {
 			entry.ConsecutiveFailures++
