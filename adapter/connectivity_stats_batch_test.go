@@ -75,14 +75,49 @@ func TestDesktopStatsRecordMatchesAndroidRules(t *testing.T) {
 	recordDesktopConnectivityStats("unset", 0, 0)
 	data := desktopLoadStatsFromDisk().Data
 	today := desktopTodayKey(time.Now())
-	if got := data["boundary"].Days[today]; got.Success != 0 || got.Failure != 1 || got.DelaySum != 1000 {
-		t.Fatalf("delay equal to the deadline must fail: %+v", got)
+	if got := data["boundary"].Days[today]; got.Success != 0 || got.Failure != 1 || got.DelaySum != desktopDefaultPenaltyDelayMs {
+		t.Fatalf("delay equal to the deadline must fail with fixed penalty: %+v", got)
 	}
-	if got := data["short"].Days[today]; got.Failure != 2 || got.DelaySum != 2000 {
-		t.Fatalf("repeated failures must each cost their deadline: %+v", got)
+	if got := data["short"].Days[today]; got.Failure != 2 || got.DelaySum != 2*desktopDefaultPenaltyDelayMs {
+		t.Fatalf("repeated failures must each cost fixed penalty: %+v", got)
 	}
 	if got := data["unset"].Days[today]; got.DelaySum != desktopDefaultPenaltyDelayMs {
 		t.Fatalf("unset deadline penalty: %+v", got)
+	}
+	if got := data["short"]; got.ConsecutiveFailures != 2 || got.LastFailureAt <= 0 {
+		t.Fatalf("expected consecutive failures=2 and lf>0, got %+v", got)
+	}
+}
+
+func TestDesktopStatsTracksJitterAndConsecutiveFailuresReset(t *testing.T) {
+	statsTestHome(t)
+	now := time.Now()
+	today := desktopTodayKey(now)
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "node", success: false, timeout: 1500, at: now},
+		{name: "node", success: false, timeout: 1500, at: now.Add(time.Second)},
+	})
+	entry := desktopLoadStatsFromDisk().Data["node"]
+	if entry.ConsecutiveFailures != 2 || entry.LastFailureAt == 0 {
+		t.Fatalf("expected cf=2 and lf>0 after failures, got %+v", entry)
+	}
+	if entry.Days[today].DelaySum != 2*desktopDefaultPenaltyDelayMs {
+		t.Fatalf("expected unified 5000ms penalty per failure, got %+v", entry.Days[today])
+	}
+
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "node", success: true, delay: 120, timeout: 1500, at: now.Add(2 * time.Second)},
+		{name: "node", success: true, delay: 15000, timeout: 20000, at: now.Add(3 * time.Second)},
+	})
+	entry = desktopLoadStatsFromDisk().Data["node"]
+	if entry.ConsecutiveFailures != 0 || entry.LastSuccessAt <= entry.LastFailureAt {
+		t.Fatalf("expected cf=0 and ls>lf after success, got %+v", entry)
+	}
+	counts := entry.Days[today]
+	wantJd := int64(120 + desktopJitterMaxSampleDelayMs)
+	wantJd2 := int64(120*120 + desktopJitterMaxSampleDelayMs*desktopJitterMaxSampleDelayMs)
+	if counts.JitterSuccess != 2 || counts.JitterDelaySum != wantJd || counts.JitterDelaySqSum != wantJd2 {
+		t.Fatalf("unexpected jitter counts: %+v", counts)
 	}
 }
 
@@ -146,5 +181,46 @@ func TestDesktopStatsIgnoresBuiltinPolicies(t *testing.T) {
 	data := desktopLoadStatsFromDisk().Data
 	if len(data) != 0 {
 		t.Fatalf("expected built-in policies to be ignored, got %+v", data)
+	}
+}
+
+func TestDesktopStatsPassiveThroughputAsymmetricEWMA(t *testing.T) {
+	statsTestHome(t)
+	now := time.Now()
+	today := desktopTodayKey(now)
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "pipe", success: true, delay: 80, timeout: 5000, at: now},
+		{name: "pipe", throughputKbps: 10000, at: now.Add(time.Second)},
+	})
+	entry := desktopLoadStatsFromDisk().Data["pipe"]
+	if entry.ThroughputKbps != 10000 || entry.ThroughputSamples != 1 || entry.ThroughputUpdatedAt <= 0 {
+		t.Fatalf("unexpected initial throughput: %+v", entry)
+	}
+
+	// Slow origin server (1000 KB/s < 10000): conservative alpha 0.15 -> 8650.
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "pipe", throughputKbps: 1000, at: now.Add(2 * time.Second)},
+	})
+	entry = desktopLoadStatsFromDisk().Data["pipe"]
+	if entry.ThroughputKbps != 8650 || entry.ThroughputSamples != 2 {
+		t.Fatalf("expected conservative downward EWMA 8650, got %+v", entry)
+	}
+
+	// Fast burst (20000 KB/s >= 8650): fast alpha 0.45 -> round(8650*0.55 + 20000*0.45) = 13758.
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "pipe", throughputKbps: 20000, at: now.Add(3 * time.Second)},
+	})
+	entry = desktopLoadStatsFromDisk().Data["pipe"]
+	if entry.ThroughputKbps != 13758 || entry.ThroughputSamples != 3 {
+		t.Fatalf("expected fast upward EWMA 13758, got %+v", entry)
+	}
+
+	// Stale (>7d) resets EWMA cleanly, and cap enforces 500_000.
+	persistDesktopStatsBatch([]desktopStatsSample{
+		{name: "pipe", throughputKbps: 900_000, at: now.Add(8 * 24 * time.Hour)},
+	})
+	entry = desktopLoadStatsFromDisk().Data["pipe"]
+	if entry.ThroughputKbps != desktopThroughputMaxKbps || entry.ThroughputSamples != 1 || entry.Days[today].Success != 1 {
+		t.Fatalf("expected stale reset & cap 500000, got %+v", entry)
 	}
 }

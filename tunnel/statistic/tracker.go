@@ -39,7 +39,8 @@ type tcpTracker struct {
 	*TrackerInfo
 	manager *Manager
 
-	pushToManager bool `json:"-"`
+	leafDownCounter *atomic.Int64 `json:"-"`
+	pushToManager   bool          `json:"-"`
 }
 
 func (tt *tcpTracker) ID() string {
@@ -56,6 +57,9 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 	if tt.pushToManager {
 		tt.manager.PushDownloaded(download)
 	}
+	if tt.leafDownCounter != nil && download > 0 {
+		tt.leafDownCounter.Add(download)
+	}
 	tt.DownloadTotal.Add(download)
 	return n, err
 }
@@ -66,6 +70,9 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 	if tt.pushToManager {
 		tt.manager.PushDownloaded(download)
 	}
+	if tt.leafDownCounter != nil && download > 0 {
+		tt.leafDownCounter.Add(download)
+	}
 	tt.DownloadTotal.Add(download)
 	return
 }
@@ -74,6 +81,9 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 	return tt.Conn, []N.CountFunc{func(download int64) {
 		if tt.pushToManager {
 			tt.manager.PushDownloaded(download)
+		}
+		if tt.leafDownCounter != nil && download > 0 {
+			tt.leafDownCounter.Add(download)
 		}
 		tt.DownloadTotal.Add(download)
 	}}
@@ -123,8 +133,9 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 	excl := pushToManager && chainExcludedFromTunnelTotals(conn.Chains())
 
 	t := &tcpTracker{
-		Conn:    conn,
-		manager: manager,
+		Conn:            conn,
+		manager:         manager,
+		leafDownCounter: manager.leafCounterFor(conn.Chains()),
 		TrackerInfo: &TrackerInfo{
 			UUID:          utils.NewUUIDV4(),
 			Start:         time.Now(),
@@ -162,7 +173,8 @@ type udpTracker struct {
 	*TrackerInfo
 	manager *Manager
 
-	pushToManager bool `json:"-"`
+	leafDownCounter *atomic.Int64 `json:"-"`
+	pushToManager   bool          `json:"-"`
 }
 
 func (ut *udpTracker) ID() string {
@@ -179,6 +191,9 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 	if ut.pushToManager {
 		ut.manager.PushDownloaded(download)
 	}
+	if ut.leafDownCounter != nil && download > 0 {
+		ut.leafDownCounter.Add(download)
+	}
 	ut.DownloadTotal.Add(download)
 	return n, addr, err
 }
@@ -188,6 +203,9 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 	download := int64(len(data))
 	if ut.pushToManager {
 		ut.manager.PushDownloaded(download)
+	}
+	if ut.leafDownCounter != nil && download > 0 {
+		ut.leafDownCounter.Add(download)
 	}
 	ut.DownloadTotal.Add(download)
 	return
@@ -218,8 +236,9 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 	excl := pushToManager && chainExcludedFromTunnelTotals(conn.Chains())
 
 	ut := &udpTracker{
-		PacketConn: conn,
-		manager:    manager,
+		PacketConn:      conn,
+		manager:         manager,
+		leafDownCounter: manager.leafCounterFor(conn.Chains()),
 		TrackerInfo: &TrackerInfo{
 			UUID:          utils.NewUUIDV4(),
 			Start:         time.Now(),

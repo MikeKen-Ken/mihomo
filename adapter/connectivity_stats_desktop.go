@@ -4,6 +4,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,26 +12,47 @@ import (
 
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 // 桌面端（非 cmfa）联通统计：与 Android connectivity.RecordDelayTestResult 同格式，
 // 写入核心 home 下 proxy-connectivity-stats.json，供 verge 排序与 UI 读取。
 
 const (
-	desktopStatsRetentionDays    = 30
-	desktopDefaultPenaltyDelayMs = 5000
-	desktopConnectivityStatsFile = "proxy-connectivity-stats.json"
+	desktopStatsRetentionDays           = 30
+	desktopDefaultPenaltyDelayMs        = 5000
+	desktopJitterMaxSampleDelayMs       = 10000
+	desktopMaxConsecutiveFailures       = 20
+	desktopThroughputMaxKbps      int64 = 500_000
+	desktopThroughputMaxSamples   int64 = 200
+	desktopThroughputStaleResetSecs     = 7 * 86400
+	desktopThroughputRetentionSecs      = 30 * 86400
+	desktopThroughputUpAlpha            = 0.45
+	desktopThroughputDownAlpha          = 0.15
+	desktopConnectivityStatsFile        = "proxy-connectivity-stats.json"
 )
 
+func init() {
+	statistic.SetThroughputObserver(recordDesktopThroughput)
+}
+
 type desktopDayCounts struct {
-	Success  int64 `json:"s"`
-	Failure  int64 `json:"f"`
-	DelaySum int64 `json:"ds,omitempty"`
+	Success          int64 `json:"s"`
+	Failure          int64 `json:"f"`
+	DelaySum         int64 `json:"ds,omitempty"`
+	JitterSuccess    int64 `json:"js,omitempty"`
+	JitterDelaySum   int64 `json:"jd,omitempty"`
+	JitterDelaySqSum int64 `json:"jd2,omitempty"`
 }
 
 type desktopProxyEntry struct {
-	Days          map[string]desktopDayCounts `json:"days"`
-	LastSuccessAt int64                       `json:"ls,omitempty"`
+	Days                map[string]desktopDayCounts `json:"days"`
+	LastSuccessAt       int64                       `json:"ls,omitempty"`
+	LastFailureAt       int64                       `json:"lf,omitempty"`
+	ConsecutiveFailures int64                       `json:"cf,omitempty"`
+	ThroughputKbps      int64                       `json:"tp,omitempty"`
+	ThroughputSamples   int64                       `json:"tpn,omitempty"`
+	ThroughputUpdatedAt int64                       `json:"tpt,omitempty"`
 }
 
 type desktopStatsFileV2 struct {
@@ -75,6 +97,7 @@ func desktopPruneExpiredEntries(now time.Time) {
 	if desktopStatsCache == nil {
 		return
 	}
+	nowUnix := now.Unix()
 	for name, entry := range desktopStatsCache {
 		if entry.Days == nil {
 			delete(desktopStatsCache, name)
@@ -84,6 +107,19 @@ func desktopPruneExpiredEntries(now time.Time) {
 		if len(entry.Days) == 0 {
 			delete(desktopStatsCache, name)
 			continue
+		}
+		if entry.ThroughputUpdatedAt <= 0 || entry.ThroughputKbps <= 0 || entry.ThroughputSamples <= 0 ||
+			nowUnix-entry.ThroughputUpdatedAt >= desktopThroughputRetentionSecs {
+			entry.ThroughputKbps = 0
+			entry.ThroughputSamples = 0
+			entry.ThroughputUpdatedAt = 0
+		} else {
+			if entry.ThroughputKbps > desktopThroughputMaxKbps {
+				entry.ThroughputKbps = desktopThroughputMaxKbps
+			}
+			if entry.ThroughputSamples > desktopThroughputMaxSamples {
+				entry.ThroughputSamples = desktopThroughputMaxSamples
+			}
 		}
 		desktopStatsCache[name] = entry
 	}
@@ -202,9 +238,56 @@ func persistDesktopStatsBatch(samples []desktopStatsSample) {
 	}
 }
 
+func recordDesktopThroughput(proxyName string, kbps int64) {
+	switch proxyName {
+	case "", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return
+	}
+	if kbps <= 0 {
+		return
+	}
+	desktopStatsWriter.recordAsync(desktopStatsSample{
+		name:           proxyName,
+		throughputKbps: kbps,
+		at:             time.Now(),
+	})
+}
+
 func applyDesktopStatsSample(sample desktopStatsSample) {
 	proxyName, now := sample.name, sample.at
 	entry := desktopStatsCache[proxyName]
+	nowUnix := now.Unix()
+	if sample.throughputKbps > 0 {
+		sampleKbps := sample.throughputKbps
+		if sampleKbps > desktopThroughputMaxKbps {
+			sampleKbps = desktopThroughputMaxKbps
+		}
+		if entry.ThroughputKbps <= 0 || entry.ThroughputSamples <= 0 || entry.ThroughputUpdatedAt <= 0 ||
+			(nowUnix-entry.ThroughputUpdatedAt) > desktopThroughputStaleResetSecs {
+			entry.ThroughputKbps = sampleKbps
+			entry.ThroughputSamples = 1
+		} else {
+			alpha := desktopThroughputDownAlpha
+			if sampleKbps >= entry.ThroughputKbps {
+				alpha = desktopThroughputUpAlpha
+			}
+			next := int64(math.Round(float64(entry.ThroughputKbps)*(1.0-alpha) + float64(sampleKbps)*alpha))
+			if next < 1 {
+				next = 1
+			} else if next > desktopThroughputMaxKbps {
+				next = desktopThroughputMaxKbps
+			}
+			entry.ThroughputKbps = next
+			if entry.ThroughputSamples < desktopThroughputMaxSamples {
+				entry.ThroughputSamples++
+			}
+		}
+		if nowUnix > entry.ThroughputUpdatedAt {
+			entry.ThroughputUpdatedAt = nowUnix
+		}
+		desktopStatsCache[proxyName] = entry
+		return
+	}
 	if entry.Days == nil {
 		entry.Days = make(map[string]desktopDayCounts)
 	}
@@ -213,12 +296,27 @@ func applyDesktopStatsSample(sample desktopStatsSample) {
 	if sample.success {
 		counts.Success++
 		counts.DelaySum += int64(sample.delay)
-		if now.Unix() > entry.LastSuccessAt {
-			entry.LastSuccessAt = now.Unix()
+		d := int64(sample.delay)
+		if d > desktopJitterMaxSampleDelayMs {
+			d = desktopJitterMaxSampleDelayMs
 		}
+		counts.JitterSuccess++
+		counts.JitterDelaySum += d
+		counts.JitterDelaySqSum += d * d
+		if nowUnix > entry.LastSuccessAt {
+			entry.LastSuccessAt = nowUnix
+		}
+		entry.ConsecutiveFailures = 0
 	} else {
 		counts.Failure++
-		counts.DelaySum += int64(sample.timeout)
+		// Unified fixed failure penalty regardless of group timeout (e.g. Download-Auto 1500ms).
+		counts.DelaySum += int64(desktopDefaultPenaltyDelayMs)
+		if nowUnix > entry.LastFailureAt {
+			entry.LastFailureAt = nowUnix
+		}
+		if entry.ConsecutiveFailures < desktopMaxConsecutiveFailures {
+			entry.ConsecutiveFailures++
+		}
 	}
 	entry.Days[day] = counts
 	desktopStatsCache[proxyName] = entry

@@ -14,6 +14,7 @@ type desktopStatsSample struct {
 	name           string
 	delay, timeout int
 	success        bool
+	throughputKbps int64
 	at             time.Time
 }
 
@@ -29,16 +30,28 @@ type desktopStatsBatchWriter struct {
 
 var desktopStatsWriter desktopStatsBatchWriter
 
-func (w *desktopStatsBatchWriter) record(sample desktopStatsSample) {
+func (w *desktopStatsBatchWriter) ensureStarted() {
 	w.once.Do(func() {
 		// At most 64 queued and 64 in the current transaction. Producers
 		// apply backpressure, and no completed URLTest has a deferred write.
 		w.requests = make(chan desktopStatsRequest, desktopStatsBatchLimit)
 		go runDesktopStatsBatches(w.requests, persistDesktopStatsBatch)
 	})
+}
+
+func (w *desktopStatsBatchWriter) record(sample desktopStatsSample) {
+	w.ensureStarted()
 	done := make(chan struct{})
 	w.requests <- desktopStatsRequest{sample: sample, done: done}
 	<-done
+}
+
+func (w *desktopStatsBatchWriter) recordAsync(sample desktopStatsSample) {
+	w.ensureStarted()
+	select {
+	case w.requests <- desktopStatsRequest{sample: sample}:
+	default:
+	}
 }
 
 func runDesktopStatsBatches(requests <-chan desktopStatsRequest, persist func([]desktopStatsSample)) {
@@ -64,7 +77,9 @@ func runDesktopStatsBatches(requests <-chan desktopStatsRequest, persist func([]
 		}
 		persist(samples)
 		for _, request := range batch {
-			close(request.done)
+			if request.done != nil {
+				close(request.done)
+			}
 		}
 	}
 }

@@ -26,15 +26,16 @@ func init() {
 }
 
 type Manager struct {
-	connections   xsync.Map[string, Tracker]
-	uploadTemp    atomic.Int64
-	downloadTemp  atomic.Int64
-	uploadBlip    atomic.Int64
-	downloadBlip  atomic.Int64
-	uploadTotal   atomic.Int64
-	downloadTotal atomic.Int64
-	pid           int32
-	memory        atomic.Uint64
+	connections      xsync.Map[string, Tracker]
+	leafDownCounters xsync.Map[string, *atomic.Int64]
+	uploadTemp       atomic.Int64
+	downloadTemp     atomic.Int64
+	uploadBlip       atomic.Int64
+	downloadBlip     atomic.Int64
+	uploadTotal      atomic.Int64
+	downloadTotal    atomic.Int64
+	pid              int32
+	memory           atomic.Uint64
 }
 
 func (m *Manager) Join(c Tracker) {
@@ -231,10 +232,12 @@ func (m *Manager) ResetStatistic() {
 
 func (m *Manager) handle() {
 	ticker := time.NewTicker(time.Second)
+	bursts := make(map[string]*leafBurstState)
 
 	for range ticker.C {
 		m.uploadBlip.Store(m.uploadTemp.Swap(0))
 		m.downloadBlip.Store(m.downloadTemp.Swap(0))
+		m.sampleLeafThroughput(bursts)
 	}
 }
 

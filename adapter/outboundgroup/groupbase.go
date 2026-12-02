@@ -31,7 +31,10 @@ const (
 )
 
 const (
-	maxConnectTimesTestCooldown = 30 * time.Second
+	maxConnectTimesTestCooldown   = 30 * time.Second
+	trafficFailureBurstThreshold  = 3
+	trafficFailureBurstWindow     = 60 * time.Second
+	trafficFailurePenaltyCooldown = 30 * time.Second
 )
 
 type GroupBase struct {
@@ -45,6 +48,10 @@ type GroupBase struct {
 	failedTestMux        sync.Mutex
 	failedTimes          int
 	failedTime           time.Time
+	trafficFailBurstProxy string
+	trafficFailBurstCount int
+	trafficFailBurstStart time.Time
+	trafficFailLastPenalty time.Time
 	failedTesting        atomic.Bool
 	connectTestMux       sync.Mutex
 	connectTimes         int
@@ -423,6 +430,41 @@ func recordConclusivePrecheck(trigger, proxyName string, delay uint16, timeoutMs
 	recordFailedTimesConnectivity(proxyName, int(delay), timeoutMs)
 }
 
+func (gb *GroupBase) recordTrafficFailureBurst(proxy C.Proxy, now time.Time) bool {
+	if proxy == nil {
+		return false
+	}
+	proxyName := proxy.Name()
+	if proxyName == "" {
+		return false
+	}
+	gb.failedTestMux.Lock()
+	defer gb.failedTestMux.Unlock()
+
+	if gb.trafficFailBurstProxy != proxyName || gb.trafficFailBurstStart.IsZero() || now.Sub(gb.trafficFailBurstStart) > trafficFailureBurstWindow {
+		if gb.trafficFailBurstProxy != proxyName {
+			gb.trafficFailLastPenalty = time.Time{}
+		}
+		gb.trafficFailBurstProxy = proxyName
+		gb.trafficFailBurstCount = 1
+		gb.trafficFailBurstStart = now
+		return false
+	}
+
+	gb.trafficFailBurstCount++
+	if gb.trafficFailBurstCount < trafficFailureBurstThreshold {
+		return false
+	}
+
+	gb.trafficFailBurstCount = 0
+	gb.trafficFailBurstStart = time.Time{}
+	if !gb.trafficFailLastPenalty.IsZero() && now.Sub(gb.trafficFailLastPenalty) < trafficFailurePenaltyCooldown {
+		return false
+	}
+	gb.trafficFailLastPenalty = now
+	return true
+}
+
 func (gb *GroupBase) resetFailedTimes() {
 	gb.failedTestMux.Lock()
 	gb.failedTimes = 0
@@ -514,6 +556,9 @@ func (gb *GroupBase) handleDialFailed(ctx context.Context, err error, proxy C.Pr
 	}
 	if gb.shouldSuppressDialFailureStats(ctx) {
 		return
+	}
+	if gb.recordTrafficFailureBurst(proxy, time.Now()) {
+		recordFailedTimesConnectivity(proxy.Name(), 0, 0)
 	}
 
 	shouldPreCheck := false
