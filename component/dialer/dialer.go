@@ -23,11 +23,79 @@ const (
 	DefaultUDPTimeout = DefaultTCPTimeout
 
 	dualStackFallbackTimeout = 300 * time.Millisecond
+	ipFailTTL                = 30 * time.Second
+	ipFailMaxEntries         = 1024
+	minSerialIPDialTimeout   = 1500 * time.Millisecond
 )
 
 var (
 	tcpConcurrent = atomic.NewBool(false)
+	ipFailMu      sync.Mutex
+	ipFailCache   = make(map[netip.Addr]time.Time)
 )
+
+func markIPDialFailed(ip netip.Addr) {
+	if !ip.IsValid() {
+		return
+	}
+	now := time.Now()
+	ipFailMu.Lock()
+	if len(ipFailCache) >= ipFailMaxEntries {
+		for k, exp := range ipFailCache {
+			if now.After(exp) {
+				delete(ipFailCache, k)
+			}
+		}
+		if len(ipFailCache) >= ipFailMaxEntries {
+			clear(ipFailCache)
+		}
+	}
+	ipFailCache[ip] = now.Add(ipFailTTL)
+	ipFailMu.Unlock()
+}
+
+func clearIPDialFailed(ip netip.Addr) {
+	if !ip.IsValid() {
+		return
+	}
+	ipFailMu.Lock()
+	delete(ipFailCache, ip)
+	ipFailMu.Unlock()
+}
+
+func prioritizeHealthyIPs(ips []netip.Addr) []netip.Addr {
+	if len(ips) <= 1 {
+		return ips
+	}
+	now := time.Now()
+	ipFailMu.Lock()
+	if len(ipFailCache) == 0 {
+		ipFailMu.Unlock()
+		return ips
+	}
+	var healthy []netip.Addr
+	var degraded []netip.Addr
+	for i, ip := range ips {
+		exp, bad := ipFailCache[ip]
+		if bad && now.After(exp) {
+			delete(ipFailCache, ip)
+			bad = false
+		}
+		if bad {
+			if degraded == nil {
+				healthy = append(make([]netip.Addr, 0, len(ips)), ips[:i]...)
+			}
+			degraded = append(degraded, ip)
+		} else if degraded != nil {
+			healthy = append(healthy, ip)
+		}
+	}
+	ipFailMu.Unlock()
+	if degraded == nil {
+		return ips
+	}
+	return append(healthy, degraded...)
+}
 
 func SetTcpConcurrent(concurrent bool) {
 	tcpConcurrent.Store(concurrent)
@@ -308,8 +376,15 @@ func parallelDialContextWith(ctx context.Context, dialFn func(context.Context, s
 	if len(ips) == 0 {
 		return nil, ErrorNoIpAddress
 	}
+	ips = prioritizeHealthyIPs(ips)
 	if len(ips) == 1 {
-		return dialFn(ctx, network, ips[0], port, opt)
+		conn, err := dialFn(ctx, network, ips[0], port, opt)
+		if err == nil {
+			clearIPDialFailed(ips[0])
+		} else if ctx.Err() == nil {
+			markIPDialFailed(ips[0])
+		}
+		return conn, err
 	}
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -317,7 +392,7 @@ func parallelDialContextWith(ctx context.Context, dialFn func(context.Context, s
 	results := make(chan dialResult)
 	returned := make(chan struct{})
 	defer close(returned)
-	racer := func(ctx context.Context, ip netip.Addr) {
+	racer := func(rctx context.Context, ip netip.Addr) {
 		result := dialResult{isPrimary: true, ip: ip}
 		defer func() {
 			select {
@@ -328,7 +403,12 @@ func parallelDialContextWith(ctx context.Context, dialFn func(context.Context, s
 				}
 			}
 		}()
-		result.Conn, result.error = dialFn(ctx, network, ip, port, opt)
+		result.Conn, result.error = dialFn(rctx, network, ip, port, opt)
+		if result.error == nil {
+			clearIPDialFailed(ip)
+		} else if rctx.Err() == nil && ctx.Err() == nil {
+			markIPDialFailed(ip)
+		}
 	}
 
 	for _, ip := range ips {
@@ -350,16 +430,50 @@ func parallelDialContextWith(ctx context.Context, dialFn func(context.Context, s
 }
 
 func serialDialContext(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
+	return serialDialContextWith(ctx, dialContext, network, ips, port, opt)
+}
+
+func serialDialContextWith(ctx context.Context, dialFn func(context.Context, string, netip.Addr, string, option) (net.Conn, error), network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
 	if len(ips) == 0 {
 		return nil, ErrorNoIpAddress
 	}
+	ips = prioritizeHealthyIPs(ips)
 	var errs []error
-	for _, ip := range ips {
-		if conn, err := dialContext(ctx, network, ip, port, opt); err == nil {
-			return conn, nil
-		} else {
-			errs = append(errs, err)
+	for idx, ip := range ips {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
 		}
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		remainingCount := len(ips) - idx
+		if remainingCount > 1 {
+			if deadline, ok := ctx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					errs = append(errs, context.DeadlineExceeded)
+					break
+				}
+				perIP := max(remaining/time.Duration(remainingCount), min(minSerialIPDialTimeout, remaining/2))
+				if perIP < remaining {
+					attemptCtx, cancel = context.WithTimeout(ctx, perIP)
+				}
+			} else {
+				attemptCtx, cancel = context.WithTimeout(ctx, DefaultTCPTimeout)
+			}
+		}
+		conn, err := dialFn(attemptCtx, network, ip, port, opt)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			clearIPDialFailed(ip)
+			return conn, nil
+		}
+		if ctx.Err() == nil {
+			markIPDialFailed(ip)
+		}
+		errs = append(errs, err)
 	}
 	return nil, errors.Join(errs...)
 }

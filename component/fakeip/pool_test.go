@@ -408,3 +408,42 @@ func TestPool_DropStaleMappingPreservesLiveHost(t *testing.T) {
 		assert.Equal(t, "stale.com", backStale)
 	}
 }
+
+func TestPool_RestoreStateWithoutOffsetKeyPreservesMappings(t *testing.T) {
+	ipnet := netip.MustParsePrefix("192.168.0.0/28")
+	pool1, tempfile, err := createCachefileStore(Options{
+		IPNet:       ipnet,
+		Persistence: true,
+	})
+	assert.Nil(t, err)
+	defer os.Remove(tempfile)
+
+	firstIP := pool1.Lookup("alpha.example")
+	secondIP := pool1.Lookup("beta.example")
+	assert.Equal(t, netip.AddrFrom4([4]byte{192, 168, 0, 4}), firstIP)
+	assert.Equal(t, netip.AddrFrom4([4]byte{192, 168, 0, 5}), secondIP)
+
+	// Simulate abrupt Windows termination where StoreState() never wrote offsetKey.
+	rawStore := pool1.store.(*cachefileStore)
+	rawStore.DeleteByHost(offsetKey)
+	rawStore.DeleteByHost(cycleKey)
+
+	pool2, err := New(Options{
+		IPNet:       ipnet,
+		Persistence: true,
+	})
+	assert.Nil(t, err)
+	pool2.store = rawStore
+	pool2.restoreState()
+
+	host1, ok1 := pool2.LookBack(firstIP)
+	host2, ok2 := pool2.LookBack(secondIP)
+	assert.True(t, ok1)
+	assert.True(t, ok2)
+	assert.Equal(t, "alpha.example", host1)
+	assert.Equal(t, "beta.example", host2)
+
+	thirdIP := pool2.Lookup("gamma.example")
+	assert.NotEqual(t, firstIP, thirdIP)
+	assert.NotEqual(t, secondIP, thirdIP)
+}

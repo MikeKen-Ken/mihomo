@@ -40,6 +40,7 @@ func (gb *GroupBase) ReorderCachedProxies(orderedNames []string) {
 		}
 	}
 	gb.runtimeOrder = indexByName
+	gb.hasRuntimeOrder.Store(true)
 
 	reordered := make([]C.Proxy, len(gb.providerProxies))
 	copy(reordered, gb.providerProxies)
@@ -66,10 +67,7 @@ func (gb *GroupBase) sortRuntimeOrder(proxies []C.Proxy) {
 // Explicit runtime ordering is an automatic policy, not a manual selection.
 // Read current shared health on every choice so groups converge as tests finish.
 func (gb *GroupBase) firstRuntimeOrderedHealthy(proxies []C.Proxy, url string) (C.Proxy, bool) {
-	gb.getProxiesMutex.Lock()
-	ordered := len(gb.runtimeOrder) > 0
-	gb.getProxiesMutex.Unlock()
-	if !ordered {
+	if !gb.hasRuntimeOrder.Load() {
 		return nil, false
 	}
 	timeout := gb.TestTimeout

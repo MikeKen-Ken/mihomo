@@ -71,6 +71,7 @@ type GroupBase struct {
 	providerVersions []uint32
 	providerProxies  []C.Proxy
 	runtimeOrder     map[string]int // guarded by getProxiesMutex
+	hasRuntimeOrder  stdAtomic.Bool
 }
 
 type proxyCacheSnapshot struct {
@@ -405,7 +406,9 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 		if testErr == nil {
 			recordProbeHealth(proxy, testURL, delay, true)
 			log.Warnln("[App] %s check result\t%s\t%s\tsuccess\t%d", trigger, gb.Name(), proxy.Name(), delay)
-			recordConclusivePrecheck(trigger, proxy.Name(), delay, timeoutMs)
+			if trigger != "max-failed-times" || delay < 2500 {
+				recordConclusivePrecheck(trigger, proxy.Name(), delay, timeoutMs)
+			}
 			if callbacks.onSuccess != nil {
 				callbacks.onSuccess()
 			}
@@ -426,12 +429,9 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 		if retryErr == nil {
 			log.Warnln("[App] %s check result\t%s\t%s\tsuccess\t%d", trigger, gb.Name(), proxy.Name(), retryDelay)
 			// A destination-specific failure must not clear the user's selection.
-			recordConclusivePrecheck(trigger, proxy.Name(), retryDelay, timeoutMs)
-			gb.resetFailedTimes()
-			return
-		}
-		if gb.traffic.receivedSince(proxyName, started) {
-			networkrecovery.RecordEvent("traffic-veto", started)
+			if trigger != "max-failed-times" || retryDelay < 2500 {
+				recordConclusivePrecheck(trigger, proxy.Name(), retryDelay, timeoutMs)
+			}
 			gb.resetFailedTimes()
 			return
 		}

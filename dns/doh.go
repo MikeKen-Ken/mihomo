@@ -49,14 +49,25 @@ const (
 
 var DefaultHTTPVersions = []C.HTTPVersion{C.HTTPVersion11, C.HTTPVersion2}
 
+type dohCreateAttempt struct {
+	done   chan struct{}
+	client *http.Client
+	err    error
+}
+
 // dnsOverHTTPS is a struct that implements the Upstream interface for the
 // DNS-over-HTTPS protocol.
 type dnsOverHTTPS struct {
 	// The Client's Transport typically has internal state (cached TCP
 	// connections), so Clients should be reused instead of created as
 	// needed. Clients are safe for concurrent use by multiple goroutines.
-	client   *http.Client
-	clientMu sync.Mutex
+	client       *http.Client
+	clientMu     sync.Mutex
+	creating     *dohCreateAttempt
+	createCancel context.CancelFunc
+	closed       bool
+	// createClientFn overrides client initialization in tests when non-nil.
+	createClientFn func(context.Context) (*http.Client, error)
 
 	// quicConfig is the QUIC configuration that is used if HTTP/3 is enabled
 	// for this upstream.
@@ -152,10 +163,9 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 	}
 
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		// If the request failed anyway, make sure we don't use this client.
-		_, resErr := doh.resetClient(ctx, client, err)
-
-		return nil, fmt.Errorf("%w (resErr:%v)", err, resErr)
+		// Invalidate the failing cached client without blocking on a synchronous re-probe.
+		doh.invalidateClient(client, err)
+		return nil, err
 	}
 
 	return msg, err
@@ -164,27 +174,26 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 // Close implements the Upstream interface for *dnsOverHTTPS.
 func (doh *dnsOverHTTPS) Close() (err error) {
 	doh.clientMu.Lock()
-	defer doh.clientMu.Unlock()
-
 	runtime.SetFinalizer(doh, nil)
+	doh.closed = true
+	cancel := doh.createCancel
+	doh.createCancel = nil
+	oldClient := doh.client
+	doh.client = nil
+	doh.clientMu.Unlock()
 
-	if doh.client == nil {
+	if cancel != nil {
+		cancel()
+	}
+	if oldClient == nil {
 		return nil
 	}
 
-	return doh.closeClient(doh.client)
+	return doh.closeClient(oldClient)
 }
 
 func (doh *dnsOverHTTPS) ResetConnection() {
-	doh.clientMu.Lock()
-	defer doh.clientMu.Unlock()
-
-	if doh.client == nil {
-		return
-	}
-
-	_ = doh.closeClient(doh.client)
-	doh.client = nil
+	doh.invalidateClient(nil, nil)
 }
 
 // closeClient cleans up resources used by client if necessary.
@@ -290,34 +299,45 @@ func (doh *dnsOverHTTPS) shouldRetry(err error) (ok bool) {
 	return false
 }
 
-// resetClient triggers re-creation of the *http.Client that is used by this
-// upstream.  This method accepts the error that caused resetting client as
-// depending on the error we may also reset the QUIC config.
-func (doh *dnsOverHTTPS) resetClient(ctx context.Context, failedClient *http.Client, resetErr error) (client *http.Client, err error) {
-	doh.clientMu.Lock()
-	defer doh.clientMu.Unlock()
-
-	if failedClient != nil && doh.client != nil && doh.client != failedClient {
-		return doh.client, nil
-	}
-
+// invalidateClient detaches failedClient (or any client when failedClient is nil)
+// and closes it outside clientMu so concurrent callers never block on close or re-probe.
+func (doh *dnsOverHTTPS) invalidateClient(failedClient *http.Client, resetErr error) {
 	if errors.Is(resetErr, quic.Err0RTTRejected) {
 		// Reset the TokenStore only if 0-RTT was rejected.
 		doh.resetQUICConfig()
 	}
 
-	oldClient := doh.client
+	doh.clientMu.Lock()
+	var oldClient *http.Client
+	if doh.client != nil && (failedClient == nil || doh.client == failedClient) {
+		oldClient = doh.client
+		doh.client = nil
+	}
+	doh.clientMu.Unlock()
+
 	if oldClient != nil {
-		closeErr := doh.closeClient(oldClient)
-		if closeErr != nil {
+		if closeErr := doh.closeClient(oldClient); closeErr != nil {
 			log.Warnln("警告: 关闭旧 HTTP 客户端失败: %v", closeErr)
 		}
 	}
+}
+
+// resetClient triggers re-creation of the *http.Client that is used by this
+// upstream.  This method accepts the error that caused resetting client as
+// depending on the error we may also reset the QUIC config.
+func (doh *dnsOverHTTPS) resetClient(ctx context.Context, failedClient *http.Client, resetErr error) (client *http.Client, err error) {
+	doh.clientMu.Lock()
+	if failedClient != nil && doh.client != nil && doh.client != failedClient {
+		c := doh.client
+		doh.clientMu.Unlock()
+		return c, nil
+	}
+	doh.clientMu.Unlock()
 
 	log.Debugln("因 %v 重新创建 HTTP 客户端", resetErr)
-	doh.client, err = doh.createClient(ctx)
-
-	return doh.client, err
+	doh.invalidateClient(failedClient, resetErr)
+	c, _, err := doh.getClient(ctx)
+	return c, err
 }
 
 // getQUICConfig returns the QUIC config in a thread-safe manner.  Note, that
@@ -339,28 +359,73 @@ func (doh *dnsOverHTTPS) resetQUICConfig() {
 	doh.quicConfig.TokenStore = newQUICTokenStore()
 }
 
-// getClient gets or lazily initializes an HTTP client (and transport) that will
-// be used for this DoH resolver.
+// getClient gets or lazily initializes an HTTP client (and transport) without
+// holding clientMu across blocking network I/O, so canceled callers return immediately.
 func (doh *dnsOverHTTPS) getClient(ctx context.Context) (c *http.Client, isCached bool, err error) {
-	startTime := time.Now()
-
 	doh.clientMu.Lock()
-	defer doh.clientMu.Unlock()
+	if doh.closed {
+		doh.clientMu.Unlock()
+		return nil, false, errors.New("doh client closed")
+	}
 	if doh.client != nil {
-		return doh.client, true, nil
+		c = doh.client
+		doh.clientMu.Unlock()
+		return c, true, nil
+	}
+	attempt := doh.creating
+	if attempt == nil {
+		attempt = &dohCreateAttempt{done: make(chan struct{})}
+		createCtx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		doh.creating = attempt
+		doh.createCancel = cancel
+		doh.clientMu.Unlock()
+
+		go func() {
+			defer cancel()
+			log.Debugln("正在创建新的 HTTP 客户端")
+			fn := doh.createClientFn
+			if fn == nil {
+				fn = doh.createClient
+			}
+			newClient, createErr := fn(createCtx)
+
+			var toClose *http.Client
+			doh.clientMu.Lock()
+			if doh.closed {
+				toClose = newClient
+				newClient = nil
+				if createErr == nil {
+					createErr = errors.New("doh client closed")
+				}
+			} else if createErr == nil && newClient != nil {
+				doh.client = newClient
+			}
+			if doh.creating == attempt {
+				doh.creating = nil
+				doh.createCancel = nil
+			}
+			attempt.client = newClient
+			attempt.err = createErr
+			close(attempt.done)
+			doh.clientMu.Unlock()
+
+			if toClose != nil {
+				_ = doh.closeClient(toClose)
+			}
+		}()
+	} else {
+		doh.clientMu.Unlock()
 	}
 
-	// Timeout can be exceeded while waiting for the lock. This happens quite
-	// often on mobile devices.
-	elapsed := time.Since(startTime)
-	if elapsed > maxElapsedTime {
-		return nil, false, fmt.Errorf("timeout exceeded: %s", elapsed)
+	select {
+	case <-attempt.done:
+		if attempt.err != nil {
+			return nil, false, attempt.err
+		}
+		return attempt.client, false, nil
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
 	}
-
-	log.Debugln("正在创建新的 HTTP 客户端")
-	doh.client, err = doh.createClient(ctx)
-
-	return doh.client, false, err
 }
 
 // createClient creates a new *http.Client instance.  The HTTP protocol version
@@ -373,15 +438,11 @@ func (doh *dnsOverHTTPS) createClient(ctx context.Context) (*http.Client, error)
 		return nil, fmt.Errorf("[%s] initializing http transport: %w", doh.url.String(), err)
 	}
 
-	client := &http.Client{
+	return &http.Client{
 		Transport: transport,
 		Timeout:   DefaultTimeout,
 		Jar:       nil,
-	}
-
-	doh.client = client
-
-	return doh.client, nil
+	}, nil
 }
 
 // createTransport initializes an HTTP transport that will be used specifically
@@ -431,10 +492,14 @@ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripp
 		// First, we attempt to create an HTTP3 transport.  If the probe QUIC
 		// connection is established successfully, we'll be using HTTP3 for this
 		// upstream.
-		transportH3, err := doh.createTransportH3(ctx, tlsConfig)
+		var transportH3 http.RoundTripper
+		transportH3, err = doh.createTransportH3(ctx, tlsConfig)
 		if err == nil {
 			log.Debugln("[%s] 本上游使用 HTTP/3：QUIC 更快", doh.url.String())
 			return transportH3, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 

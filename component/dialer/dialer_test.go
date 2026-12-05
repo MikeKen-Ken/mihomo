@@ -124,3 +124,50 @@ func TestParallelDialContextCancelsLosingRacers(t *testing.T) {
 		t.Fatal("losing parallel racer context was not canceled")
 	}
 }
+
+func TestSerialDialContextSplitsTimeoutAndDeprioritizesFailedIP(t *testing.T) {
+	deadIP := netip.MustParseAddr("192.0.2.10")
+	liveIP := netip.MustParseAddr("192.0.2.11")
+	clearIPDialFailed(deadIP)
+	clearIPDialFailed(liveIP)
+	t.Cleanup(func() {
+		clearIPDialFailed(deadIP)
+		clearIPDialFailed(liveIP)
+	})
+
+	var order []netip.Addr
+	liveConn := &stubConn{}
+	dialFn := func(ctx context.Context, _ string, ip netip.Addr, _ string, _ option) (net.Conn, error) {
+		order = append(order, ip)
+		if ip == deadIP {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return liveConn, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	conn, err := serialDialContextWith(ctx, dialFn, "tcp", []netip.Addr{deadIP, liveIP}, "443", option{})
+	if err != nil {
+		t.Fatalf("serialDialContextWith failed: %v", err)
+	}
+	if conn != liveConn {
+		t.Fatalf("got conn=%v want liveConn", conn)
+	}
+	if len(order) != 2 || order[0] != deadIP || order[1] != liveIP {
+		t.Fatalf("unexpected first dial order: %v", order)
+	}
+
+	// Second attempt should try liveIP first because deadIP is in short-term penalty cache.
+	order = nil
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	conn2, err := serialDialContextWith(ctx2, dialFn, "tcp", []netip.Addr{deadIP, liveIP}, "443", option{})
+	if err != nil || conn2 != liveConn {
+		t.Fatalf("second dial failed: conn=%v err=%v", conn2, err)
+	}
+	if len(order) != 1 || order[0] != liveIP {
+		t.Fatalf("expected liveIP to be prioritized first, got order=%v", order)
+	}
+}

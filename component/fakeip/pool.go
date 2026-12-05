@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	offsetKey = "key-offset-fake-ip"
-	cycleKey  = "key-cycle-fake-ip"
+	offsetKey             = "key-offset-fake-ip"
+	cycleKey              = "key-cycle-fake-ip"
+	offsetPersistInterval = 32
 )
 
 type store interface {
@@ -30,14 +31,15 @@ type store interface {
 
 // Pool is an implementation about fake ip generator without storage
 type Pool struct {
-	gateway netip.Addr
-	first   netip.Addr
-	last    netip.Addr
-	offset  netip.Addr
-	cycle   bool
-	mux     sync.Mutex
-	ipnet   netip.Prefix
-	store   store
+	gateway    netip.Addr
+	first      netip.Addr
+	last       netip.Addr
+	offset     netip.Addr
+	cycle      bool
+	allocCount uint32
+	mux        sync.Mutex
+	ipnet      netip.Prefix
+	store      store
 }
 
 // Lookup return a fake ip with host
@@ -167,6 +169,10 @@ func (p *Pool) get(host string) netip.Addr {
 	}
 
 	p.store.PutByIP(p.offset, host)
+	p.allocCount++
+	if p.allocCount%offsetPersistInterval == 0 {
+		p.storeStateLocked()
+	}
 	return p.offset
 }
 
@@ -182,16 +188,20 @@ func (p *Pool) FlushFakeIP() error {
 	return err
 }
 
-func (p *Pool) StoreState() {
-	p.mux.Lock()
-	defer p.mux.Unlock()
-
+func (p *Pool) storeStateLocked() {
 	if s, ok := p.store.(*cachefileStore); ok {
 		s.PutByHost(offsetKey, p.offset)
 		if p.cycle {
 			s.PutByHost(cycleKey, p.offset)
 		}
 	}
+}
+
+func (p *Pool) StoreState() {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
+	p.storeStateLocked()
 }
 
 func (p *Pool) restoreState() {
@@ -207,7 +217,9 @@ func (p *Pool) restoreState() {
 				_ = p.FlushFakeIP()
 			}
 		} else if s.Exist(p.first) {
-			_ = p.FlushFakeIP()
+			// Preserve persisted mappings after abrupt termination; get() skips occupied slots.
+			p.offset = p.first
+			p.storeStateLocked()
 		}
 	}
 }

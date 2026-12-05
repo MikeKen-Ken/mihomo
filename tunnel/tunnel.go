@@ -32,8 +32,8 @@ import (
 )
 
 const (
-	queueCapacity  = 64  // chan capacity tcpQueue and udpQueue
-	senderCapacity = 128 // chan capacity of PacketSender
+	queueCapacity  = 256 // chan capacity tcpQueue and udpQueue
+	senderCapacity = 256 // chan capacity of PacketSender
 )
 
 type rulesSnapshot struct {
@@ -488,7 +488,6 @@ func preHandleMetadata(metadata *C.Metadata) error {
 				metadata.Host = node.Domain
 			}
 		} else if resolver.IsFakeIP(metadata.DstIP) {
-			resolver.OnFakeIPRecordMissing(metadata.DstIP)
 			return fmt.Errorf("fake DNS record %s missing", metadata.DstIP)
 		}
 	} else if node, ok := resolver.DefaultHosts.Search(metadata.Host, true); ok {
@@ -683,6 +682,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 
 			if fakeIPRecordMissing {
 				if metadata.SniffHost == "" {
+					resolver.OnFakeIPRecordMissing(fakeIP)
 					return nil, nil, fmt.Errorf("fake DNS record %s missing and UDP sniff did not recover a domain", fakeIP)
 				}
 				metadata.Host = metadata.SniffHost
@@ -785,6 +785,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	// If both trials have failed, we can do nothing but give up
 	if preHandleFailed {
+		if resolver.IsFakeIP(fakeIP) {
+			resolver.OnFakeIPRecordMissing(fakeIP)
+		}
 		log.Debugln("[元数据预处理] 无法为连接嗅探到域名 %s --> %s，放弃",
 			metadata.SourceDetail(), metadata.RemoteAddress())
 		return

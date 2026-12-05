@@ -48,3 +48,26 @@ func TestFakeIPRecoveryDoesNotDeleteMissingMapping(t *testing.T) {
 	}
 	assert.Equal(t, fakeIPMissThreshold-1, tracker.byIP[other].count)
 }
+
+func TestFakeIPRecoveryEnforcesClearCooldown(t *testing.T) {
+	ip := netip.MustParseAddr("198.18.0.98")
+	stub := &fakeIPMapperStub{}
+
+	oldMapper := DefaultHostMapper
+	DefaultHostMapper = stub
+	defer func() { DefaultHostMapper = oldMapper }()
+
+	clears := 0
+	tracker := fakeIPRecovery{
+		byIP:         make(map[netip.Addr]fakeIPMissState),
+		lastWarn:     make(map[netip.Addr]time.Time),
+		clearCacheFn: func() { clears++ },
+	}
+
+	for round := 0; round < 3; round++ {
+		for i := 0; i < fakeIPMissThreshold; i++ {
+			tracker.onMiss(ip)
+		}
+	}
+	assert.Equal(t, 1, clears, "ClearCache must be rate-limited by fakeIPClearCooldown")
+}

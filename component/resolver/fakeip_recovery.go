@@ -12,6 +12,7 @@ const (
 	fakeIPMissThreshold  = 6
 	fakeIPMissWindow     = 1 * time.Minute
 	fakeIPWarnCooldown   = time.Minute
+	fakeIPClearCooldown  = 5 * time.Minute
 	fakeIPStateRetention = 10 * time.Minute
 )
 
@@ -21,9 +22,11 @@ type fakeIPMissState struct {
 }
 
 type fakeIPRecovery struct {
-	mu             sync.Mutex
-	byIP           map[netip.Addr]fakeIPMissState
-	lastWarn       map[netip.Addr]time.Time
+	mu           sync.Mutex
+	byIP         map[netip.Addr]fakeIPMissState
+	lastWarn     map[netip.Addr]time.Time
+	lastClear    time.Time
+	clearCacheFn func()
 }
 
 var fakeIPRecoveryTracker fakeIPRecovery = fakeIPRecovery{
@@ -47,7 +50,11 @@ func (r *fakeIPRecovery) onMiss(ip netip.Addr) {
 		return
 	}
 
-	ClearCache()
+	if r.clearCacheFn != nil {
+		r.clearCacheFn()
+	} else {
+		ClearCache()
+	}
 	log.Warnln("[DNS] Fake-IP reverse lookup failed repeatedly; DNS response cache cleared, waiting for the client to resolve again: %s", ip)
 }
 
@@ -83,6 +90,10 @@ func (r *fakeIPRecovery) recordAndShouldRepair(ip netip.Addr) bool {
 	}
 
 	delete(r.byIP, ip)
+	if !r.lastClear.IsZero() && now.Sub(r.lastClear) < fakeIPClearCooldown {
+		return false
+	}
+	r.lastClear = now
 	return true
 }
 

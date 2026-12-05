@@ -60,3 +60,35 @@ func TestIndependentFailuresStillTriggerFailover(t *testing.T) {
 		t.Fatalf("failovers = %d, want 1", failures.Load())
 	}
 }
+
+type doubleFailWithTrafficProxy struct {
+	C.Proxy
+	gb *GroupBase
+	mu sync.Mutex
+	n  int
+}
+
+func (p *doubleFailWithTrafficProxy) Name() string { return "traffic-proxy" }
+func (p *doubleFailWithTrafficProxy) URLTest(_ context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
+	p.mu.Lock()
+	p.n++
+	call := p.n
+	p.mu.Unlock()
+	if call >= 2 && p.gb != nil {
+		p.gb.traffic.record(p.Name())
+	}
+	return 0, errors.New("probe failed")
+}
+
+func TestDoubleProbeFailureNotVetoedByTrafficOnSecondProbe(t *testing.T) {
+	gb := NewGroupBase(GroupBaseOption{Name: "probe-test", Type: C.Fallback, TestTimeout: 100})
+	proxy := &doubleFailWithTrafficProxy{gb: gb}
+	var failures atomic.Int32
+	gb.scheduleCurrentProxyPreHealthCheck(proxy, "https://unavailable.example/probe", "204", "max-failed-times", false, proxyPrecheckCallbacks{
+		onFailure: func() { failures.Add(1) },
+	})
+	waitForCondition(t, time.Second, func() bool { return !gb.connectTesting.Load() })
+	if failures.Load() != 1 {
+		t.Fatalf("failovers = %d, want 1 even when traffic trickled during confirmation probe", failures.Load())
+	}
+}

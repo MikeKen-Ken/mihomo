@@ -6,10 +6,13 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"net/url"
 	"testing"
 	"time"
 
+	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/common/lru"
+	"github.com/metacubex/quic-go"
 	D "github.com/miekg/dns"
 )
 
@@ -109,5 +112,135 @@ func TestResolverLookupIPWaitsForAAAAWhenAFails(t *testing.T) {
 	want := netip.MustParseAddr("2001:db8::42")
 	if len(ips) != 1 || ips[0] != want {
 		t.Fatalf("expected [%v], got %v", want, ips)
+	}
+}
+
+func TestDoHGetClientDoesNotBlockCanceledCaller(t *testing.T) {
+	u, _ := url.Parse("https://dns.example/dns-query")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	doh := &dnsOverHTTPS{
+		url:  u,
+		addr: u.String(),
+		createClientFn: func(ctx context.Context) (*http.Client, error) {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			select {
+			case <-release:
+				return &http.Client{}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	defer func() {
+		close(release)
+		_ = doh.Close()
+	}()
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, _, err := doh.getClient(context.Background())
+		errCh1 <- err
+	}()
+	<-started
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel2()
+	t0 := time.Now()
+	_, _, err2 := doh.getClient(ctx2)
+	elapsed := time.Since(t0)
+	if !errors.Is(err2, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for second caller, got %v", err2)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("getClient blocked canceled caller for %v", elapsed)
+	}
+}
+
+func TestDoQGetConnectionDoesNotBlockCanceledCaller(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	doq := &dnsOverQUIC{
+		addr: "127.0.0.1:853",
+		openConnFn: func(ctx context.Context) (*quic.Conn, error) {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			select {
+			case <-release:
+				return nil, errors.New("stub done")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	defer func() {
+		close(release)
+		_ = doq.Close()
+	}()
+
+	go func() {
+		_, _ = doq.getConnection(context.Background(), true)
+	}()
+	<-started
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel2()
+	t0 := time.Now()
+	_, err2 := doq.getConnection(ctx2, true)
+	elapsed := time.Since(t0)
+	if !errors.Is(err2, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err2)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("getConnection blocked canceled caller for %v", elapsed)
+	}
+}
+
+func TestResolverIPExchangeFallbackGetsFreshTimeout(t *testing.T) {
+	r := &Resolver{
+		cache: lru.New(lru.WithSize[string, *D.Msg](16)),
+		main: []dnsClient{
+			&mockDNSClient{
+				fn: func(ctx context.Context, _ *D.Msg) (*D.Msg, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			},
+		},
+		fallback: []dnsClient{
+			&mockDNSClient{
+				fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					resp := new(D.Msg)
+					resp.SetReply(m)
+					resp.Answer = append(resp.Answer, &D.A{
+						Hdr: D.RR_Header{Name: m.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60},
+						A:   net.ParseIP("1.1.1.1").To4(),
+					})
+					return resp, nil
+				},
+			},
+		},
+	}
+
+	req := new(D.Msg)
+	req.SetQuestion("example.com.", D.TypeA)
+	expiredCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	msg, err := r.ipExchange(expiredCtx, req)
+	if err != nil {
+		t.Fatalf("expected fallback to succeed with fresh timeout, got err=%v", err)
+	}
+	if msg == nil || len(msg.Answer) != 1 {
+		t.Fatalf("expected 1 answer from fallback, got %v", msg)
 	}
 }

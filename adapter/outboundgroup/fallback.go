@@ -119,6 +119,9 @@ func (f *Fallback) healthCheckForProxy(proxy C.Proxy, selection manualSelectionS
 	groupNamesLog := make([]string, 0, len(targets))
 	for _, target := range targets {
 		started := time.Now()
+		if target.group != f && target.group.testUrl != f.testUrl {
+			recordProbeHealth(proxy, target.group.testUrl, 0, false)
+		}
 		candidate, _ := target.group.GroupBase.healthCheckCandidate(target.group.testUrl, target.group.expectedStatus)
 		if candidate == nil {
 			continue

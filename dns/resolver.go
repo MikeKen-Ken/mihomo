@@ -361,7 +361,18 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 		}
 	}
 
-	res = <-r.asyncExchange(ctx, r.fallback, m)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		err = ctx.Err()
+		return
+	}
+	fallbackCtx := ctx
+	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || (ok && time.Until(deadline) < resolver.DefaultDNSTimeout/2) {
+		var cancel context.CancelFunc
+		fallbackCtx, cancel = context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+		defer cancel()
+	}
+
+	res = <-r.asyncExchange(fallbackCtx, r.fallback, m)
 	msg, err = res.Msg, res.Error
 	return
 }
@@ -527,7 +538,7 @@ func NewResolverFromClient(client dnsClient) *Resolver {
 
 func NewResolver(config Config) (rs Resolvers) {
 	defaultResolver := &Resolver{
-		ipv6:        config.IPv6,
+		ipv6:        false,
 		main:        transform(config.Default, nil),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
