@@ -26,10 +26,10 @@ const (
 	desktopMaxConsecutiveFailures        = 20
 	desktopThroughputMaxKbps       int64 = 500_000
 	desktopThroughputMaxSamples    int64 = 200
-	desktopThroughputStaleResetSecs      = 7 * 86400
+	desktopThroughputStaleResetSecs      = 2 * 86400
 	desktopThroughputRetentionSecs       = 30 * 86400
 	desktopThroughputUpAlpha             = 0.45
-	desktopThroughputDownAlpha           = 0.15
+	desktopThroughputDownAlpha           = 0.30
 	desktopMaxSafeCount            int64 = 9_007_199_254_740_991
 	desktopMaxFutureTimestampSkew  int64 = 300
 	desktopConnectivityStatsFile         = "proxy-connectivity-stats.json"

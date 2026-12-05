@@ -197,27 +197,27 @@ func TestDesktopStatsPassiveThroughputAsymmetricEWMA(t *testing.T) {
 		t.Fatalf("unexpected initial throughput: %+v", entry)
 	}
 
-	// Slow origin server (1000 KB/s < 10000): conservative alpha 0.15 -> 8650.
+	// Slow origin server (1000 KB/s < 10000): responsive downward alpha 0.30 -> 7300.
 	persistDesktopStatsBatch([]desktopStatsSample{
 		{name: "pipe", throughputKbps: 1000, at: now.Add(2 * time.Second)},
 	})
 	entry = desktopLoadStatsFromDisk().Data["pipe"]
-	if entry.ThroughputKbps != 8650 || entry.ThroughputSamples != 2 {
-		t.Fatalf("expected conservative downward EWMA 8650, got %+v", entry)
+	if entry.ThroughputKbps != 7300 || entry.ThroughputSamples != 2 {
+		t.Fatalf("expected downward EWMA 7300, got %+v", entry)
 	}
 
-	// Fast burst (20000 KB/s >= 8650): fast alpha 0.45 -> round(8650*0.55 + 20000*0.45) = 13758.
+	// Fast burst (20000 KB/s >= 7300): fast alpha 0.45 -> round(7300*0.55 + 20000*0.45) = 13015.
 	persistDesktopStatsBatch([]desktopStatsSample{
 		{name: "pipe", throughputKbps: 20000, at: now.Add(3 * time.Second)},
 	})
 	entry = desktopLoadStatsFromDisk().Data["pipe"]
-	if entry.ThroughputKbps != 13758 || entry.ThroughputSamples != 3 {
-		t.Fatalf("expected fast upward EWMA 13758, got %+v", entry)
+	if entry.ThroughputKbps != 13015 || entry.ThroughputSamples != 3 {
+		t.Fatalf("expected fast upward EWMA 13015, got %+v", entry)
 	}
 
-	// Stale (>7d) resets EWMA cleanly, and cap enforces 500_000.
+	// Stale (>2d) resets EWMA cleanly, and cap enforces 500_000.
 	persistDesktopStatsBatch([]desktopStatsSample{
-		{name: "pipe", throughputKbps: 900_000, at: now.Add(8 * 24 * time.Hour)},
+		{name: "pipe", throughputKbps: 900_000, at: now.Add(3 * 24 * time.Hour)},
 	})
 	entry = desktopLoadStatsFromDisk().Data["pipe"]
 	if entry.ThroughputKbps != desktopThroughputMaxKbps || entry.ThroughputSamples != 1 || entry.Days[today].Success != 1 {
