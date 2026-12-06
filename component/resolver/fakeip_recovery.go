@@ -9,13 +9,18 @@ import (
 )
 
 const (
-	fakeIPWarnCooldown   = 5 * time.Minute
-	fakeIPStateRetention = 15 * time.Minute
+	fakeIPWarnCooldown      = 5 * time.Minute
+	fakeIPStateRetention    = 15 * time.Minute
+	fakeIPBurstWindow       = 5 * time.Second
+	fakeIPBurstThreshold    = 3
+	fakeIPTightLoopBackoff  = 350 * time.Millisecond
 )
 
 type fakeIPWarnState struct {
-	lastWarn   time.Time
-	suppressed int
+	lastWarn    time.Time
+	suppressed  int
+	burstStart  time.Time
+	burstCount  int
 }
 
 type fakeIPRecovery struct {
@@ -42,6 +47,15 @@ func OnFakeIPRecordMissingWithDetail(ip netip.Addr, detail string) {
 		return
 	}
 	fakeIPRecoveryTracker.onMiss(ip, detail)
+}
+
+// FakeIPMissBackoff 在客户端对同一过期 Fake-IP 发生高频重连风暴时返回有界退避时长，
+// 避免紧循环空转打满 TUN 栈与 CPU；前几次未命中仍返回 0，不影响正常重解析。
+func FakeIPMissBackoff(ip netip.Addr) time.Duration {
+	if !IsFakeIP(ip) {
+		return 0
+	}
+	return fakeIPRecoveryTracker.missBackoff(ip)
 }
 
 func (r *fakeIPRecovery) now() time.Time {
@@ -77,7 +91,9 @@ func (r *fakeIPRecovery) onMiss(ip netip.Addr, detail string) {
 	if ok {
 		suppressed = st.suppressed
 	}
-	r.warnState[ip] = fakeIPWarnState{lastWarn: now, suppressed: 0}
+	st.lastWarn = now
+	st.suppressed = 0
+	r.warnState[ip] = st
 	r.mu.Unlock()
 
 	switch {
@@ -92,9 +108,36 @@ func (r *fakeIPRecovery) onMiss(ip netip.Addr, detail string) {
 	}
 }
 
+func (r *fakeIPRecovery) missBackoff(ip netip.Addr) time.Duration {
+	now := r.now()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cleanupLocked(now)
+
+	st := r.warnState[ip]
+	if st.burstStart.IsZero() || now.Sub(st.burstStart) > fakeIPBurstWindow {
+		st.burstStart = now
+		st.burstCount = 1
+		r.warnState[ip] = st
+		return 0
+	}
+
+	st.burstCount++
+	r.warnState[ip] = st
+	if st.burstCount <= fakeIPBurstThreshold {
+		return 0
+	}
+	return fakeIPTightLoopBackoff
+}
+
 func (r *fakeIPRecovery) cleanupLocked(now time.Time) {
 	for ip, st := range r.warnState {
-		if now.Sub(st.lastWarn) > fakeIPStateRetention {
+		lastActivity := st.lastWarn
+		if st.burstStart.After(lastActivity) {
+			lastActivity = st.burstStart
+		}
+		if !lastActivity.IsZero() && now.Sub(lastActivity) > fakeIPStateRetention {
 			delete(r.warnState, ip)
 		}
 	}

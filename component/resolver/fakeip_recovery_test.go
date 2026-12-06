@@ -112,7 +112,31 @@ func TestFakeIPRecoveryCleansUpExpiredState(t *testing.T) {
 
 	now = now.Add(fakeIPStateRetention + time.Second)
 	tracker.onMiss(ip2, "")
-
 	assert.NotContains(t, tracker.warnState, ip1)
 	assert.Contains(t, tracker.warnState, ip2)
+}
+
+func TestFakeIPMissBackoffThrottlesTightLoopOnlyAfterBurst(t *testing.T) {
+	ip := netip.MustParseAddr("198.18.0.98")
+	now := time.Unix(4000, 0)
+	tracker := fakeIPRecovery{
+		warnState: make(map[netip.Addr]fakeIPWarnState),
+		nowFn:     func() time.Time { return now },
+		warnFn:    func(string, ...any) {},
+	}
+
+	// First fakeIPBurstThreshold misses return 0 backoff so normal re-resolution is unaffected.
+	for i := 0; i < fakeIPBurstThreshold; i++ {
+		assert.Equal(t, time.Duration(0), tracker.missBackoff(ip))
+		now = now.Add(20 * time.Millisecond)
+	}
+
+	// Subsequent tight-loop misses inside fakeIPBurstWindow are throttled, capped at <= 500ms.
+	backoff := tracker.missBackoff(ip)
+	assert.Greater(t, backoff, time.Duration(0))
+	assert.LessOrEqual(t, backoff, 500*time.Millisecond)
+
+	// After the burst window expires, counter resets and first miss returns 0 again.
+	now = now.Add(fakeIPBurstWindow + time.Second)
+	assert.Equal(t, time.Duration(0), tracker.missBackoff(ip))
 }

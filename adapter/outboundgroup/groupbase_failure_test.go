@@ -263,3 +263,67 @@ func waitForCondition(t *testing.T, timeout time.Duration, condition func() bool
 		time.Sleep(time.Millisecond)
 	}
 }
+
+type countingHealthyProxy struct {
+	C.Proxy
+	name  string
+	calls atomic.Int32
+}
+
+func (p *countingHealthyProxy) Name() string        { return p.name }
+func (p *countingHealthyProxy) Type() C.AdapterType { return C.Shadowsocks }
+func (p *countingHealthyProxy) URLTest(_ context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
+	p.calls.Add(1)
+	return 25, nil
+}
+
+func TestMaxFailedTimesSuccessCooldownPreventsRepeatedPrecheckStorm(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var nowMu sync.Mutex
+	gb := NewGroupBase(GroupBaseOption{
+		Name:                 "Auto",
+		Type:                 C.Fallback,
+		TestTimeout:          500,
+		FailureResetInterval: 5000,
+		MaxFailedTimes:       2,
+	})
+	gb.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	proxyA := &countingHealthyProxy{name: "proxy-a"}
+	proxyB := &countingHealthyProxy{name: "proxy-b"}
+	dialErr := errors.New("dial tcp i/o timeout")
+
+	// Trigger initial max-failed-times precheck -> succeeds once.
+	gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyA, "https://www.gstatic.com/generate_204", "204", func() {})
+	gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyA, "https://www.gstatic.com/generate_204", "204", func() {})
+	waitForCondition(t, time.Second, func() bool { return !gb.connectTesting.Load() && proxyA.calls.Load() == 1 })
+
+	// 8 more dial failures within 5s must be suppressed by maxFailedTimesSuccessCooldown.
+	for i := 0; i < 8; i++ {
+		nowMu.Lock()
+		now = now.Add(500 * time.Millisecond)
+		nowMu.Unlock()
+		gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyA, "https://www.gstatic.com/generate_204", "204", func() {})
+	}
+	waitForCondition(t, time.Second, func() bool { return !gb.connectTesting.Load() })
+	if got := proxyA.calls.Load(); got != 1 {
+		t.Fatalf("proxyA URLTest calls during cooldown = %d, want 1", got)
+	}
+
+	// Switching to a different proxy is not suppressed by proxy-a's cooldown.
+	gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyB, "https://www.gstatic.com/generate_204", "204", func() {})
+	gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyB, "https://www.gstatic.com/generate_204", "204", func() {})
+	waitForCondition(t, time.Second, func() bool { return !gb.connectTesting.Load() && proxyB.calls.Load() == 1 })
+
+	// After cooldown expires, proxy-a precheck triggers again normally.
+	nowMu.Lock()
+	now = now.Add(maxFailedTimesSuccessCooldown + time.Second)
+	nowMu.Unlock()
+	gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyA, "https://www.gstatic.com/generate_204", "204", func() {})
+	gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyA, "https://www.gstatic.com/generate_204", "204", func() {})
+	waitForCondition(t, time.Second, func() bool { return !gb.connectTesting.Load() && proxyA.calls.Load() == 2 })
+}

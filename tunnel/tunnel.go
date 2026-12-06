@@ -787,6 +787,10 @@ func handleTCPConn(connCtx C.ConnContext) {
 	if preHandleFailed {
 		if resolver.IsFakeIP(fakeIP) {
 			resolver.OnFakeIPRecordMissingWithDetail(fakeIP, fmt.Sprintf("%s %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress()))
+			if backoff := resolver.FakeIPMissBackoff(fakeIP); backoff > 0 {
+				timer := time.NewTimer(backoff)
+				<-timer.C
+			}
 		}
 		log.Debugln("[元数据预处理] 无法为连接嗅探到域名 %s --> %s，放弃",
 			metadata.SourceDetail(), metadata.RemoteAddress())
@@ -895,25 +899,113 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
 	}
 }
 
+const (
+	rejectLogCooldown       = 60 * time.Second
+	rejectLogStateRetention = 10 * time.Minute
+)
+
+type rejectLogKey struct {
+	network string
+	process string
+	host    string
+}
+
+type rejectLogEntry struct {
+	lastAt     time.Time
+	suppressed int
+}
+
+type rejectLogLimiter struct {
+	mu    sync.Mutex
+	state map[rejectLogKey]rejectLogEntry
+	nowFn func() time.Time
+}
+
+var defaultRejectLogLimiter = rejectLogLimiter{
+	state: make(map[rejectLogKey]rejectLogEntry),
+}
+
+func (l *rejectLogLimiter) now() time.Time {
+	if l.nowFn != nil {
+		return l.nowFn()
+	}
+	return time.Now()
+}
+
+func isRejectChain(chains C.Chain) bool {
+	if len(chains) == 0 {
+		return false
+	}
+	last := strings.ToUpper(chains[0])
+	return last == "REJECT" || last == "REJECT-DROP"
+}
+
+func (l *rejectLogLimiter) allow(metadata *C.Metadata, chains C.Chain) (emitInfo bool, suppressed int) {
+	if metadata == nil || !isRejectChain(chains) {
+		return true, 0
+	}
+	host := metadata.Host
+	if host == "" {
+		host = metadata.RemoteAddress()
+	}
+	key := rejectLogKey{
+		network: strings.ToUpper(metadata.NetWork.String()),
+		process: metadata.Process,
+		host:    host,
+	}
+	now := l.now()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k, v := range l.state {
+		if now.Sub(v.lastAt) > rejectLogStateRetention {
+			delete(l.state, k)
+		}
+	}
+	entry, ok := l.state[key]
+	if ok && now.Sub(entry.lastAt) < rejectLogCooldown {
+		entry.suppressed++
+		l.state[key] = entry
+		return false, 0
+	}
+	suppressed = entry.suppressed
+	l.state[key] = rejectLogEntry{lastAt: now, suppressed: 0}
+	return true, suppressed
+}
+
 func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+	chains := remoteConn.Chains()
+	emitInfo, suppressed := defaultRejectLogLimiter.allow(metadata, chains)
+	suffix := ""
+	if suppressed > 0 {
+		suffix = fmt.Sprintf(" (suppressed %d similar REJECT logs)", suppressed)
+	}
+	logConn := func(format string, v ...any) {
+		if emitInfo {
+			log.Infoln(format+suffix, v...)
+		} else {
+			log.Debugln(format, v...)
+		}
+	}
+
 	if features.CMFA {
-		logMetadataCMFA(metadata, rule, remoteConn)
+		logMetadataCMFAWithLogger(metadata, rule, remoteConn, logConn)
 		return
 	}
 	// 非 CMFA：连接日志统一为「源 --> 目的 --> …」链式箭头，便于客户端解析（与 CMFA 分支风格一致）
 	currentMode := Mode()
 	switch {
 	case metadata.SpecialProxy != "":
-		log.Infoln("[%s] %s --> %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
+		logConn("[%s] %s --> %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), chains.String())
 	case rule != nil:
 		ruleInfo := formatRuleInfo(rule, metadata)
-		log.Infoln("[%s] %s --> %s --> %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), ruleInfo, remoteConn.Chains().String())
+		logConn("[%s] %s --> %s --> %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), ruleInfo, chains.String())
 	case currentMode == Global:
-		log.Infoln("[%s] %s --> %s --> GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+		logConn("[%s] %s --> %s --> GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
 	case currentMode == Direct:
-		log.Infoln("[%s] %s --> %s --> DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+		logConn("[%s] %s --> %s --> DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
 	default:
-		log.Infoln("[%s] %s --> %s --> no rule matched --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
+		logConn("[%s] %s --> %s --> no rule matched --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), chains.String())
 	}
 }
 
@@ -940,6 +1032,10 @@ func formatRuleInfo(rule C.Rule, metadata *C.Metadata) string {
 // logMetadataCMFA formats log for Android (CMFA), plain text only (no ANSI; logcat shows raw codes)
 // Format: [TCP] 127.0.0.1:54210 --> com.android.vending --> play-fe.googleapis.com:443 --> proxy --> DOMAIN-SUFFIX,+..googleapis.com --> 🔀[🇭🇰 01]
 func logMetadataCMFA(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+	logMetadataCMFAWithLogger(metadata, rule, remoteConn, log.Infoln)
+}
+
+func logMetadataCMFAWithLogger(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection, logFn func(string, ...any)) {
 	network := strings.ToUpper(metadata.NetWork.String())
 	sourceAddr := metadata.SourceAddress()
 	process := metadata.Process
@@ -954,7 +1050,7 @@ func logMetadataCMFA(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection)
 	currentMode := Mode()
 	switch {
 	case metadata.SpecialProxy != "":
-		log.Infoln("[%s] %s%s --> %s --> %s --> %s",
+		logFn("[%s] %s%s --> %s --> %s --> %s",
 			network, sourceAddr, processPart, remoteAddr, metadata.SpecialProxy, chains)
 	case rule != nil:
 		ruleType, ruleDetail := formatRuleInfoCMFA(rule, metadata)
@@ -962,16 +1058,16 @@ func logMetadataCMFA(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection)
 		if ruleDetail != "" {
 			ruleDetailPart = fmt.Sprintf(" --> %s", ruleDetail)
 		}
-		log.Infoln("[%s] %s%s --> %s --> %s%s --> %s",
+		logFn("[%s] %s%s --> %s --> %s%s --> %s",
 			network, sourceAddr, processPart, remoteAddr, ruleType, ruleDetailPart, chains)
 	case currentMode == Global:
-		log.Infoln("[%s] %s%s --> %s --> global --> %s",
+		logFn("[%s] %s%s --> %s --> global --> %s",
 			network, sourceAddr, processPart, remoteAddr, chains)
 	case currentMode == Direct:
-		log.Infoln("[%s] %s%s --> %s --> direct --> %s",
+		logFn("[%s] %s%s --> %s --> direct --> %s",
 			network, sourceAddr, processPart, remoteAddr, chains)
 	default:
-		log.Infoln("[%s] %s%s --> %s --> no match --> %s",
+		logFn("[%s] %s%s --> %s --> no match --> %s",
 			network, sourceAddr, processPart, remoteAddr, chains)
 	}
 }

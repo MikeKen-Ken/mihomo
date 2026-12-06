@@ -33,6 +33,7 @@ const (
 
 const (
 	maxConnectTimesTestCooldown   = 30 * time.Second
+	maxFailedTimesSuccessCooldown = 15 * time.Second
 	trafficFailureBurstThreshold  = 3
 	trafficFailureBurstWindow     = 60 * time.Second
 	trafficFailurePenaltyCooldown = 30 * time.Second
@@ -40,15 +41,18 @@ const (
 
 type GroupBase struct {
 	*outbound.Base
-	hidden               bool
-	icon                 string
-	filterRegs           []*regexp2.Regexp
-	excludeFilterRegs    []*regexp2.Regexp
-	excludeTypeArray     []string
-	providers            []P.ProxyProvider
-	failedTestMux        sync.Mutex
-	failedTimes          int
-	failedTime           time.Time
+	hidden                    bool
+	icon                      string
+	filterRegs                []*regexp2.Regexp
+	excludeFilterRegs         []*regexp2.Regexp
+	excludeTypeArray          []string
+	providers                 []P.ProxyProvider
+	failedTestMux             sync.Mutex
+	failedTimes               int
+	failedTime                time.Time
+	lastFailedPrecheckOKProxy string
+	lastFailedPrecheckOKAt    time.Time
+	nowFn                     func() time.Time
 	trafficFailBurstProxy string
 	trafficFailBurstCount int
 	trafficFailBurstStart time.Time
@@ -366,7 +370,7 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 	if proxy != nil {
 		proxyName = proxy.Name()
 	}
-	log.Warnln("[App] %s precheck started\tgroup=%s\tproxy=%s", trigger, gb.Name(), proxyName)
+	log.Debugln("[App] %s precheck started\tgroup=%s\tproxy=%s", trigger, gb.Name(), proxyName)
 
 	go func() {
 		defer gb.connectTesting.Store(false)
@@ -397,7 +401,7 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 			return proxy.URLTest(C.WithConnectivityProbe(ctx), url, expected)
 		}
 
-		log.Warnln("[App] %s check started\tgroup=%s\tproxy=%s\ttimeoutMs=%d", trigger, gb.Name(), proxy.Name(), timeoutMs)
+		log.Debugln("[App] %s check started\tgroup=%s\tproxy=%s\ttimeoutMs=%d", trigger, gb.Name(), proxy.Name(), timeoutMs)
 		if notifyUI {
 			notifyMaxConnectTimesTestTriggered(gb.Name(), proxy.Name())
 		}
@@ -405,7 +409,10 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 		delay, testErr := runURLTest(testURL, status)
 		if testErr == nil {
 			recordProbeHealth(proxy, testURL, delay, true)
-			log.Warnln("[App] %s check result\t%s\t%s\tsuccess\t%d", trigger, gb.Name(), proxy.Name(), delay)
+			log.Debugln("[App] %s check result\t%s\t%s\tsuccess\t%d", trigger, gb.Name(), proxy.Name(), delay)
+			if trigger == "max-failed-times" {
+				gb.recordFailedPrecheckSuccess(proxyName)
+			}
 			if trigger != "max-failed-times" || delay < 2500 {
 				recordConclusivePrecheck(trigger, proxy.Name(), delay, timeoutMs)
 			}
@@ -428,6 +435,9 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 		retryDelay, retryErr := runURLTest(independentProbeURL(testURL), confirmationStatus)
 		if retryErr == nil {
 			log.Warnln("[App] %s check result\t%s\t%s\tsuccess\t%d", trigger, gb.Name(), proxy.Name(), retryDelay)
+			if trigger == "max-failed-times" {
+				gb.recordFailedPrecheckSuccess(proxyName)
+			}
 			// A destination-specific failure must not clear the user's selection.
 			if trigger != "max-failed-times" || retryDelay < 2500 {
 				recordConclusivePrecheck(trigger, proxy.Name(), retryDelay, timeoutMs)
@@ -491,6 +501,23 @@ func (gb *GroupBase) recordTrafficFailureBurst(proxy C.Proxy, now time.Time) boo
 	}
 	gb.trafficFailLastPenalty = now
 	return true
+}
+
+func (gb *GroupBase) now() time.Time {
+	if gb.nowFn != nil {
+		return gb.nowFn()
+	}
+	return time.Now()
+}
+
+func (gb *GroupBase) recordFailedPrecheckSuccess(proxyName string) {
+	if proxyName == "" {
+		return
+	}
+	gb.failedTestMux.Lock()
+	gb.lastFailedPrecheckOKProxy = proxyName
+	gb.lastFailedPrecheckOKAt = gb.now()
+	gb.failedTestMux.Unlock()
 }
 
 func (gb *GroupBase) resetFailedTimes() {
@@ -594,22 +621,42 @@ func (gb *GroupBase) handleDialFailed(ctx context.Context, err error, proxy C.Pr
 		log.Warnln("[App] max-failed-times threshold reached\tgroup=%s\treason=connection refused", gb.Name())
 		shouldPreCheck = true
 	} else {
+		now := gb.now()
+		proxyName := ""
+		if proxy != nil {
+			proxyName = proxy.Name()
+		}
 		gb.failedTestMux.Lock()
 		gb.failedTimes++
 		if gb.failedTimes == 1 {
 			log.Debugln("Proxy group %s first failure", gb.Name())
-			gb.failedTime = time.Now()
+			gb.failedTime = now
 		} else {
-			if time.Since(gb.failedTime) > time.Duration(gb.failureResetInterval)*time.Millisecond {
-				log.Warnln("[App] max-failed-times reset\tgroup=%s\treason=window expired\tcount=%d", gb.Name(), gb.failedTimes)
+			if now.Sub(gb.failedTime) > time.Duration(gb.failureResetInterval)*time.Millisecond {
+				log.Debugln("[App] max-failed-times reset\tgroup=%s\treason=window expired\tcount=%d", gb.Name(), gb.failedTimes)
 				gb.failedTimes = 1
-				gb.failedTime = time.Now()
+				gb.failedTime = now
 			} else {
 				log.Debugln("Proxy group %s failure count: %d", gb.Name(), gb.failedTimes)
 			}
 		}
-		log.Warnln("[App] max-failed-times updated\tgroup=%s\tcount=%d\tthreshold=%d\twindowMs=%d", gb.Name(), gb.failedTimes, gb.maxFailedTimes, gb.failureResetInterval)
-		shouldPreCheck = gb.failedTimes == gb.maxFailedTimes
+		if gb.failedTimes >= gb.maxFailedTimes {
+			if proxyName != "" &&
+				gb.lastFailedPrecheckOKProxy == proxyName &&
+				!gb.lastFailedPrecheckOKAt.IsZero() &&
+				now.Sub(gb.lastFailedPrecheckOKAt) < maxFailedTimesSuccessCooldown {
+				log.Debugln("[App] max-failed-times cooldown suppressed precheck\tgroup=%s\tproxy=%s\tcount=%d", gb.Name(), proxyName, gb.failedTimes)
+				gb.failedTimes = 0
+				gb.failedTime = time.Time{}
+			} else if gb.failedTimes == gb.maxFailedTimes {
+				log.Warnln("[App] max-failed-times updated\tgroup=%s\tcount=%d\tthreshold=%d\twindowMs=%d", gb.Name(), gb.failedTimes, gb.maxFailedTimes, gb.failureResetInterval)
+				shouldPreCheck = true
+			} else {
+				log.Warnln("[App] max-failed-times updated\tgroup=%s\tcount=%d\tthreshold=%d\twindowMs=%d", gb.Name(), gb.failedTimes, gb.maxFailedTimes, gb.failureResetInterval)
+			}
+		} else {
+			log.Debugln("[App] max-failed-times updated\tgroup=%s\tcount=%d\tthreshold=%d\twindowMs=%d", gb.Name(), gb.failedTimes, gb.maxFailedTimes, gb.failureResetInterval)
+		}
 		gb.failedTestMux.Unlock()
 	}
 

@@ -595,17 +595,41 @@ func (l *Listener) OnReload() {
 	}
 }
 
+const tunInterfaceWarnCooldown = 10 * time.Second
+
 type cDialerInterfaceFinder struct {
 	tunName                 string
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
+	mu                      sync.Mutex
+	lastWarnAt              time.Time
+	suppressed              int
+	nowFn                   func() time.Time
+	warnFn                  func(format string, v ...any)
+}
+
+func (d *cDialerInterfaceFinder) now() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+func (d *cDialerInterfaceFinder) warn(format string, v ...any) {
+	if d.warnFn != nil {
+		d.warnFn(format, v...)
+		return
+	}
+	log.Warnln(format, v...)
 }
 
 func (d *cDialerInterfaceFinder) DefaultInterfaceName(destination netip.Addr) string {
 	if netInterface, _ := DefaultInterfaceFinder.ByAddr(destination); netInterface != nil {
 		return netInterface.Name
 	}
-	if netInterface := d.defaultInterfaceMonitor.DefaultInterface(); netInterface != nil {
-		return netInterface.Name
+	if d.defaultInterfaceMonitor != nil {
+		if netInterface := d.defaultInterfaceMonitor.DefaultInterface(); netInterface != nil {
+			return netInterface.Name
+		}
 	}
 	return ""
 }
@@ -614,15 +638,32 @@ func (d *cDialerInterfaceFinder) FindInterfaceName(destination netip.Addr) strin
 	for _, dest := range []netip.Addr{destination, netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
 		autoDetectInterfaceName := d.DefaultInterfaceName(dest)
 		if autoDetectInterfaceName == d.tunName {
-			log.Warnln("[TUN] 为 %s 自动检测网卡与 tun 同名", destination.String())
+			log.Debugln("[TUN] 为 %s 自动检测网卡与 tun 同名", destination.String())
 		} else if autoDetectInterfaceName == "" || autoDetectInterfaceName == "<nil>" {
-			log.Warnln("[TUN] 为 %s 自动检测网卡得到空名称", destination.String())
+			log.Debugln("[TUN] 为 %s 自动检测网卡得到空名称", destination.String())
 		} else {
 			log.Debugln("[TUN] 为 %s 自动检测网卡 --> %s", destination, autoDetectInterfaceName)
 			return autoDetectInterfaceName
 		}
 	}
-	log.Warnln("[TUN] 为 %s 自动检测网卡失败，返回 '<invalid>' 以避免环回", destination)
+
+	now := d.now()
+	d.mu.Lock()
+	if !d.lastWarnAt.IsZero() && now.Sub(d.lastWarnAt) < tunInterfaceWarnCooldown {
+		d.suppressed++
+		d.mu.Unlock()
+		return "<invalid>"
+	}
+	suppressed := d.suppressed
+	d.lastWarnAt = now
+	d.suppressed = 0
+	d.mu.Unlock()
+
+	if suppressed > 0 {
+		d.warn("[TUN] 为 %s 自动检测网卡失败，返回 '<invalid>' 以避免环回（已折叠 %d 次同类告警）", destination, suppressed)
+	} else {
+		d.warn("[TUN] 为 %s 自动检测网卡失败，返回 '<invalid>' 以避免环回", destination)
+	}
 	return "<invalid>"
 }
 
