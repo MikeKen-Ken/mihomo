@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"fmt"
 	"net/netip"
 	"testing"
 	"time"
@@ -8,8 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-type fakeIPMapperStub struct {
-}
+type fakeIPMapperStub struct{}
 
 func (f *fakeIPMapperStub) FakeIPEnabled() bool              { return true }
 func (f *fakeIPMapperStub) MappingEnabled() bool             { return true }
@@ -19,55 +19,100 @@ func (f *fakeIPMapperStub) IsExistFakeIP(ip netip.Addr) bool   { return f.IsFake
 func (f *fakeIPMapperStub) FindHostByIP(netip.Addr) (string, bool) {
 	return "", false
 }
-func (f *fakeIPMapperStub) FlushFakeIP() error { return nil }
+func (f *fakeIPMapperStub) FlushFakeIP() error               { return nil }
 func (f *fakeIPMapperStub) DeleteFakeIPMapping(netip.Addr)    {}
 func (f *fakeIPMapperStub) InsertHostByIP(netip.Addr, string) {}
 func (f *fakeIPMapperStub) StoreFakePoolState()               {}
 
-func TestFakeIPRecoveryDoesNotDeleteMissingMapping(t *testing.T) {
-	ip := netip.MustParseAddr("198.18.0.98")
-	stub := &fakeIPMapperStub{}
-
-	oldMapper := DefaultHostMapper
-	DefaultHostMapper = stub
-	defer func() { DefaultHostMapper = oldMapper }()
-
-	tracker := fakeIPRecovery{
-		byIP:     make(map[netip.Addr]fakeIPMissState),
-		lastWarn: make(map[netip.Addr]time.Time),
-	}
-
-	for i := 0; i < fakeIPMissThreshold; i++ {
-		tracker.onMiss(ip)
-	}
-	assert.NotContains(t, tracker.byIP, ip)
-
-	other := netip.MustParseAddr("198.18.0.21")
-	for i := 0; i < fakeIPMissThreshold-1; i++ {
-		tracker.onMiss(other)
-	}
-	assert.Equal(t, fakeIPMissThreshold-1, tracker.byIP[other].count)
+type fakeResolverStub struct {
+	Resolver
+	cleared bool
 }
 
-func TestFakeIPRecoveryEnforcesClearCooldown(t *testing.T) {
+func (f *fakeResolverStub) ClearCache() {
+	f.cleared = true
+}
+
+func TestFakeIPRecoveryDoesNotClearGlobalCacheAndRateLimits(t *testing.T) {
 	ip := netip.MustParseAddr("198.18.0.98")
 	stub := &fakeIPMapperStub{}
+	resStub := &fakeResolverStub{}
 
 	oldMapper := DefaultHostMapper
+	oldResolver := DefaultResolver
 	DefaultHostMapper = stub
-	defer func() { DefaultHostMapper = oldMapper }()
+	DefaultResolver = resStub
+	defer func() {
+		DefaultHostMapper = oldMapper
+		DefaultResolver = oldResolver
+	}()
 
-	clears := 0
+	now := time.Unix(1000, 0)
+	var logs []string
 	tracker := fakeIPRecovery{
-		byIP:         make(map[netip.Addr]fakeIPMissState),
-		lastWarn:     make(map[netip.Addr]time.Time),
-		clearCacheFn: func() { clears++ },
+		warnState: make(map[netip.Addr]fakeIPWarnState),
+		nowFn:     func() time.Time { return now },
+		warnFn: func(format string, v ...any) {
+			logs = append(logs, fmt.Sprintf(format, v...))
+		},
 	}
 
-	for round := 0; round < 3; round++ {
-		for i := 0; i < fakeIPMissThreshold; i++ {
-			tracker.onMiss(ip)
-		}
+	for i := 0; i < 20; i++ {
+		tracker.onMiss(ip, "TCP 198.18.0.1:1234(app.exe) --> 198.18.0.98:443")
+		now = now.Add(10 * time.Second)
 	}
-	assert.Equal(t, 1, clears, "ClearCache must be rate-limited by fakeIPClearCooldown")
+
+	assert.False(t, resStub.cleared, "repeated Fake-IP reverse-lookup misses must not clear global DNS cache")
+	assert.Len(t, logs, 1, "warnings within fakeIPWarnCooldown must be rate-limited to 1")
+	assert.Contains(t, logs[0], "TCP 198.18.0.1:1234(app.exe) --> 198.18.0.98:443")
+	assert.Equal(t, 19, tracker.warnState[ip].suppressed)
+}
+
+func TestFakeIPRecoveryReportsSuppressedCountAfterCooldown(t *testing.T) {
+	ip := netip.MustParseAddr("198.18.0.98")
+	now := time.Unix(2000, 0)
+	var logs []string
+	tracker := fakeIPRecovery{
+		warnState: make(map[netip.Addr]fakeIPWarnState),
+		nowFn:     func() time.Time { return now },
+		warnFn: func(format string, v ...any) {
+			logs = append(logs, fmt.Sprintf(format, v...))
+		},
+	}
+
+	tracker.onMiss(ip, "UDP 198.18.0.1:5000(foo.exe) --> 198.18.0.98:443")
+	now = now.Add(time.Minute)
+	tracker.onMiss(ip, "UDP 198.18.0.1:5001(foo.exe) --> 198.18.0.98:443")
+	tracker.onMiss(ip, "UDP 198.18.0.1:5002(foo.exe) --> 198.18.0.98:443")
+
+	assert.Len(t, logs, 1)
+	assert.Equal(t, 2, tracker.warnState[ip].suppressed)
+
+	now = now.Add(fakeIPWarnCooldown)
+	tracker.onMiss(ip, "UDP 198.18.0.1:5003(foo.exe) --> 198.18.0.98:443")
+
+	assert.Len(t, logs, 2)
+	assert.Contains(t, logs[1], "suppressed 2 similar failures")
+	assert.Contains(t, logs[1], "UDP 198.18.0.1:5003(foo.exe) --> 198.18.0.98:443")
+	assert.Equal(t, 0, tracker.warnState[ip].suppressed)
+}
+
+func TestFakeIPRecoveryCleansUpExpiredState(t *testing.T) {
+	ip1 := netip.MustParseAddr("198.18.0.98")
+	ip2 := netip.MustParseAddr("198.18.0.99")
+	now := time.Unix(3000, 0)
+	tracker := fakeIPRecovery{
+		warnState: make(map[netip.Addr]fakeIPWarnState),
+		nowFn:     func() time.Time { return now },
+		warnFn:    func(string, ...any) {},
+	}
+
+	tracker.onMiss(ip1, "")
+	assert.Contains(t, tracker.warnState, ip1)
+
+	now = now.Add(fakeIPStateRetention + time.Second)
+	tracker.onMiss(ip2, "")
+
+	assert.NotContains(t, tracker.warnState, ip1)
+	assert.Contains(t, tracker.warnState, ip2)
 }

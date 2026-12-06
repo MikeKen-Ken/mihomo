@@ -682,7 +682,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 
 			if fakeIPRecordMissing {
 				if metadata.SniffHost == "" {
-					resolver.OnFakeIPRecordMissing(fakeIP)
+					resolver.OnFakeIPRecordMissingWithDetail(fakeIP, fmt.Sprintf("%s %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress()))
 					return nil, nil, fmt.Errorf("fake DNS record %s missing and UDP sniff did not recover a domain", fakeIP)
 				}
 				metadata.Host = metadata.SniffHost
@@ -786,7 +786,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	// If both trials have failed, we can do nothing but give up
 	if preHandleFailed {
 		if resolver.IsFakeIP(fakeIP) {
-			resolver.OnFakeIPRecordMissing(fakeIP)
+			resolver.OnFakeIPRecordMissingWithDetail(fakeIP, fmt.Sprintf("%s %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress()))
 		}
 		log.Debugln("[元数据预处理] 无法为连接嗅探到域名 %s --> %s，放弃",
 			metadata.SourceDetail(), metadata.RemoteAddress())
