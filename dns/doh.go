@@ -454,12 +454,14 @@ func (doh *dnsOverHTTPS) createClient(ctx context.Context) (*http.Client, error)
 func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripper, err error) {
 	// http.Transport dials in a context detached from the request, so a dial
 	// that the query has given up on must still end on its own.
+	// Bind dialer locally so Transport.DialContext does not capture doh and block its finalizer.
+	dialer := doh.dialer
 	transport := &http.Transport{
 		DisableCompression: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 			defer cancel()
-			return doh.dialer.DialContext(ctx, network, addr)
+			return dialer.DialContext(ctx, network, addr)
 		},
 		IdleConnTimeout:     transportDefaultIdleConnTimeout,
 		TLSHandshakeTimeout: dialTimeout,
@@ -594,6 +596,11 @@ func (doh *dnsOverHTTPS) createTransportH3(
 		return nil, err
 	}
 
+	dialer := doh.dialer
+	urlHost := ""
+	if doh.url != nil {
+		urlHost = doh.url.Host
+	}
 	rt := &http3.Transport{
 		Dial: func(
 			ctx context.Context,
@@ -604,7 +611,7 @@ func (doh *dnsOverHTTPS) createTransportH3(
 			tlsCfg *tls.Config,
 			cfg *quic.Config,
 		) (c *quic.Conn, err error) {
-			return doh.dialQuic(ctx, addr, tlsCfg, cfg)
+			return dialDoHQuic(ctx, dialer, urlHost, addr, tlsCfg, cfg)
 		},
 		DisableCompression: true,
 		TLSClientConfig:    tlsConfig,
@@ -615,6 +622,14 @@ func (doh *dnsOverHTTPS) createTransportH3(
 }
 
 func (doh *dnsOverHTTPS) dialQuic(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+	urlHost := ""
+	if doh.url != nil {
+		urlHost = doh.url.Host
+	}
+	return dialDoHQuic(ctx, doh.dialer, urlHost, addr, tlsCfg, cfg)
+}
+
+func dialDoHQuic(ctx context.Context, dialer *dnsDialer, urlHost string, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 	ip, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -627,7 +642,7 @@ func (doh *dnsOverHTTPS) dialQuic(ctx context.Context, addr string, tlsCfg *tls.
 		IP:   net.ParseIP(ip),
 		Port: portInt,
 	}
-	packetConn, err := doh.dialer.ListenPacket(ctx, "udp", addr)
+	packetConn, err := dialer.ListenPacket(ctx, "udp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -635,11 +650,11 @@ func (doh *dnsOverHTTPS) dialQuic(ctx context.Context, addr string, tlsCfg *tls.
 	transport.SetCreatedConn(true) // auto close conn
 	transport.SetSingleUse(true)   // auto close transport
 	tlsCfg = tlsCfg.Clone()
-	if host, _, err := net.SplitHostPort(doh.url.Host); err == nil {
+	if host, _, err := net.SplitHostPort(urlHost); err == nil {
 		tlsCfg.ServerName = host
 	} else {
 		// It's ok if net.SplitHostPort returns an error - it could be a hostname/IP address without a port.
-		tlsCfg.ServerName = doh.url.Host
+		tlsCfg.ServerName = urlHost
 	}
 	quicConn, err := transport.DialEarly(ctx, &udpAddr, tlsCfg, cfg)
 	if err != nil {

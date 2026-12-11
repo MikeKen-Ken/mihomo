@@ -3,7 +3,9 @@ package dns
 import (
 	"context"
 	"errors"
+	"io"
 	"net/netip"
+	"reflect"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -526,6 +528,65 @@ func (rs Resolvers) ResetConnection() {
 	rs.Resolver.ResetConnection()
 	rs.ProxyResolver.ResetConnection()
 	rs.DirectResolver.ResetConnection()
+}
+
+func (r *Resolver) closeWithSeen(seen map[dnsClient]struct{}, errs *[]error) {
+	if r == nil {
+		return
+	}
+	r.group.Reset()
+	r.ClearCache()
+
+	closeClient := func(c dnsClient) {
+		if c == nil {
+			return
+		}
+		if t := reflect.TypeOf(c); t != nil && t.Comparable() {
+			if _, ok := seen[c]; ok {
+				return
+			}
+			seen[c] = struct{}{}
+		}
+		if closer, ok := c.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				*errs = append(*errs, err)
+			}
+		}
+	}
+
+	for _, c := range r.main {
+		closeClient(c)
+	}
+	for _, c := range r.fallback {
+		closeClient(c)
+	}
+	for _, p := range r.policy {
+		if p != nil {
+			p.forEachClient(closeClient)
+		}
+	}
+	if r.defaultResolver != nil {
+		r.defaultResolver.closeWithSeen(seen, errs)
+	}
+}
+
+func (r *Resolver) Close() error {
+	if r == nil {
+		return nil
+	}
+	seen := make(map[dnsClient]struct{})
+	var errs []error
+	r.closeWithSeen(seen, &errs)
+	return errors.Join(errs...)
+}
+
+func (rs Resolvers) Close() error {
+	seen := make(map[dnsClient]struct{})
+	var errs []error
+	rs.Resolver.closeWithSeen(seen, &errs)
+	rs.ProxyResolver.closeWithSeen(seen, &errs)
+	rs.DirectResolver.closeWithSeen(seen, &errs)
+	return errors.Join(errs...)
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {

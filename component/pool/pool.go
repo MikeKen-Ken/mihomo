@@ -91,9 +91,17 @@ func (p *pool[T]) Put(item T) {
 }
 
 func recycle[T any](p *Pool[T]) {
-	for item := range p.pool.ch {
-		if p.pool.evict != nil {
-			p.pool.evict(item.elm)
+	for {
+		select {
+		case item, ok := <-p.pool.ch:
+			if !ok {
+				return
+			}
+			if p.pool.evict != nil {
+				p.pool.evict(item.elm)
+			}
+		default:
+			return
 		}
 	}
 }

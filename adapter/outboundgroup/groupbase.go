@@ -39,6 +39,21 @@ const (
 	trafficFailurePenaltyCooldown = 30 * time.Second
 )
 
+type connectTimesState struct {
+	groupName         string
+	mu                sync.Mutex
+	connectTimes      int
+	lastConnectTestAt time.Time
+}
+
+func (s *connectTimesState) reset() {
+	s.mu.Lock()
+	s.connectTimes = 0
+	s.lastConnectTestAt = time.Time{}
+	s.mu.Unlock()
+	notifyProxyGroupRefresh(s.groupName)
+}
+
 type GroupBase struct {
 	*outbound.Base
 	hidden                    bool
@@ -53,21 +68,20 @@ type GroupBase struct {
 	lastFailedPrecheckOKProxy string
 	lastFailedPrecheckOKAt    time.Time
 	nowFn                     func() time.Time
-	trafficFailBurstProxy string
-	trafficFailBurstCount int
-	trafficFailBurstStart time.Time
-	trafficFailLastPenalty time.Time
-	failedTesting        atomic.Bool
-	connectTestMux       sync.Mutex
-	connectTimes         int
-	lastConnectTestAt    time.Time
-	connectTesting       atomic.Bool
-	TestTimeout          int
-	failureResetInterval int
-	maxFailedTimes       int
-	maxConnectTimes      int
-	selectionPersistence manualSelectionPersistence
-	traffic              trafficEvidence
+	trafficFailBurstProxy     string
+	trafficFailBurstCount     int
+	trafficFailBurstStart     time.Time
+	trafficFailLastPenalty    time.Time
+	failedTesting             atomic.Bool
+	connectStateOnce          sync.Once
+	connectState              *connectTimesState
+	connectTesting            atomic.Bool
+	TestTimeout               int
+	failureResetInterval      int
+	maxFailedTimes            int
+	maxConnectTimes           int
+	selectionPersistence      manualSelectionPersistence
+	traffic                   trafficEvidence
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
@@ -136,6 +150,9 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		maxConnectTimes:      opt.MaxConnectTimes,
 		selectionPersistence: cacheManualSelectionPersistence{},
 	}
+	gb.connectStateOnce.Do(func() {
+		gb.connectState = &connectTimesState{groupName: opt.Name}
+	})
 
 	if gb.TestTimeout == 0 {
 		gb.TestTimeout = 5000
@@ -333,25 +350,26 @@ func (gb *GroupBase) onRequestAttempt(proxy C.Proxy, testURL string, expectedSta
 
 	shouldTest := false
 	currentConnectTimes := 0
-	gb.connectTestMux.Lock()
-	gb.connectTimes++
-	currentConnectTimes = gb.connectTimes
-	if gb.connectTimes >= gb.maxConnectTimes {
-		gb.connectTimes = 0
-		if gb.lastConnectTestAt.IsZero() || time.Since(gb.lastConnectTestAt) >= maxConnectTimesTestCooldown {
+	cs := gb.ensureConnectState()
+	cs.mu.Lock()
+	cs.connectTimes++
+	currentConnectTimes = cs.connectTimes
+	if cs.connectTimes >= gb.maxConnectTimes {
+		cs.connectTimes = 0
+		if cs.lastConnectTestAt.IsZero() || time.Since(cs.lastConnectTestAt) >= maxConnectTimesTestCooldown {
 			shouldTest = true
 		}
 	}
-	gb.connectTestMux.Unlock()
+	cs.mu.Unlock()
 	notifyProxyGroupRefresh(gb.Name())
 
 	if !shouldTest {
 		log.Debugln("Proxy group %s: max-connect-times count has not reached the cooldown threshold, count=%d/%d", gb.Name(), currentConnectTimes, gb.maxConnectTimes)
 		return
 	}
-	gb.connectTestMux.Lock()
-	gb.lastConnectTestAt = time.Now()
-	gb.connectTestMux.Unlock()
+	cs.mu.Lock()
+	cs.lastConnectTestAt = time.Now()
+	cs.mu.Unlock()
 
 	gb.scheduleCurrentProxyPreHealthCheck(proxy, testURL, expectedStatus, "max-connect-times", true, proxyPrecheckCallbacks{onFailure: fn})
 }
@@ -527,12 +545,23 @@ func (gb *GroupBase) resetFailedTimes() {
 	gb.failedTestMux.Unlock()
 }
 
+func (gb *GroupBase) ensureConnectState() *connectTimesState {
+	gb.connectStateOnce.Do(func() {
+		name := ""
+		if gb.Base != nil {
+			name = gb.Name()
+		}
+		gb.connectState = &connectTimesState{groupName: name}
+	})
+	return gb.connectState
+}
+
+func (gb *GroupBase) connectTimesResetFunc() func() {
+	return gb.ensureConnectState().reset
+}
+
 func (gb *GroupBase) resetConnectTimes() {
-	gb.connectTestMux.Lock()
-	gb.connectTimes = 0
-	gb.lastConnectTestAt = time.Time{}
-	gb.connectTestMux.Unlock()
-	notifyProxyGroupRefresh(gb.Name())
+	gb.ensureConnectState().reset()
 }
 
 func (gb *GroupBase) ResetConnectTimes() {
@@ -540,9 +569,10 @@ func (gb *GroupBase) ResetConnectTimes() {
 }
 
 func (gb *GroupBase) ConnectTimes() int {
-	gb.connectTestMux.Lock()
-	defer gb.connectTestMux.Unlock()
-	return gb.connectTimes
+	cs := gb.ensureConnectState()
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.connectTimes
 }
 
 func (gb *GroupBase) MaxConnectTimes() int {

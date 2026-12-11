@@ -2,9 +2,11 @@ package executor
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -103,8 +105,12 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
+	oldProviders := tunnel.Providers()
 	updateProxies(cfg.Proxies, cfg.Providers)
+	closeReplacedProviders(oldProviders, cfg.Providers)
+	oldRuleProviders := tunnel.RuleProviders()
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	closeReplacedProviders(oldRuleProviders, cfg.RuleProviders)
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
@@ -152,6 +158,7 @@ func ApplyRulesOnly(cfg *config.Config) {
 		loadProvider(toLoad)
 	}
 	updateRules(cfg.Rules, cfg.SubRules, merged)
+	closeReplacedProviders(existing, merged)
 	if cfg.DNS != nil && makeDNSStateKey(cfg.DNS, cfg.General.IPv6) != lastDNSStateKey {
 		prevStatus := tunnel.Status()
 		tunnel.OnSuspend()
@@ -299,6 +306,8 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	}
 	lastDNSStateKey = dnsStateKey
 
+	oldResolver := resolver.DefaultResolver
+
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
@@ -306,6 +315,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
 		dns.ReCreateServer("", nil)
+		closeResolver(oldResolver)
 		return
 	}
 
@@ -365,6 +375,31 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	}
 
 	dns.ReCreateServer(c.Listen, s)
+	closeResolver(oldResolver)
+}
+
+func closeResolver(r resolver.Resolver) {
+	if r == nil {
+		return
+	}
+	if closer, ok := r.(io.Closer); ok {
+		_ = closer.Close()
+	}
+}
+
+func closeReplacedProviders[T P.Provider](previous, current map[string]T) {
+	for name, prev := range previous {
+		if cur, ok := current[name]; ok {
+			tCur := reflect.TypeOf(cur)
+			tPrev := reflect.TypeOf(prev)
+			if tCur != nil && tPrev != nil && tCur.Comparable() && tPrev.Comparable() && any(cur) == any(prev) {
+				continue
+			}
+		}
+		if closer, ok := any(prev).(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
 }
 
 func makeDNSStateKey(c *config.DNS, generalIPv6 bool) string {

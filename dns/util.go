@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -181,6 +182,13 @@ func (c clientWithDisableTypes) inRR(rr D.RR) bool {
 	return ok
 }
 
+func (c *clientWithDisableTypes) Close() error {
+	if closer, ok := c.dnsClient.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
 func warpClientWithDisableTypes(c dnsClient, params map[string]string) dnsClient {
 	disableTypes := make(map[uint16]struct{})
 	if params["disable-ipv4"] == "true" {
@@ -203,7 +211,7 @@ func warpClientWithDisableTypes(c dnsClient, params map[string]string) dnsClient
 		}
 	}
 	if len(disableTypes) > 0 {
-		return clientWithDisableTypes{c, disableTypes}
+		return &clientWithDisableTypes{c, disableTypes}
 	}
 	return c
 }
@@ -212,6 +220,13 @@ type clientWithEdns0Subnet struct {
 	dnsClient
 	ecsPrefix   netip.Prefix
 	ecsOverride bool
+}
+
+func (c *clientWithEdns0Subnet) Close() error {
+	if closer, ok := c.dnsClient.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 func (c clientWithEdns0Subnet) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
@@ -242,7 +257,7 @@ func warpClientWithEdns0Subnet(c dnsClient, params map[string]string) dnsClient 
 		if params["ecs-override"] == "true" {
 			ecsOverride = true
 		}
-		return clientWithEdns0Subnet{c, ecsPrefix, ecsOverride}
+		return &clientWithEdns0Subnet{c, ecsPrefix, ecsOverride}
 	}
 	return c
 }

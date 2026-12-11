@@ -207,13 +207,16 @@ func registerConnectTimesResetToProviders(group C.ProxyAdapter) {
 		return
 	}
 
-	resetable, ok := group.(interface{ resetConnectTimes() })
+	resetable, ok := group.(interface{ connectTimesResetFunc() func() })
 	if !ok {
 		return
 	}
 
+	// Register a callback bound only to connectTimesState, never to *GroupBase,
+	// so HealthCheck.process() does not pin GroupBase -> providers -> wrapper Finalizers.
+	resetFn := resetable.connectTimesResetFunc()
 	for _, pd := range proxyGroup.Providers() {
-		pd.RegisterHealthCheckCallback(resetable.resetConnectTimes)
+		pd.RegisterHealthCheckCallback(resetFn)
 	}
 }
 

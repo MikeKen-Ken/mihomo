@@ -20,7 +20,7 @@ jobs:
       - name: Recovery and concurrency regression gate
         env:
           CGO_ENABLED: '1'
-        run: go test -race ./networkrecovery ./dns ./adapter ./adapter/outboundgroup ./adapter/provider ./hub/route
+        run: go test -race ./networkrecovery ./dns ./adapter ./adapter/outboundgroup ./adapter/provider ./hub/route ./hub/executor ./component/pool ./listener/sing_tun
   build:
     needs: recovery-tests
     runs-on: ubuntu-latest
