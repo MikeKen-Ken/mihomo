@@ -61,10 +61,19 @@ func (u *URLTest) ForceSet(name string) {
 	u.fastSingle.Reset()
 }
 
+// ReorderCachedProxies reorders the cached proxy slice and clears any active
+// recovery hold and fast-node cache so the new order takes effect immediately.
+func (u *URLTest) ReorderCachedProxies(orderedNames []string) {
+	u.GroupBase.ReorderCachedProxies(orderedNames)
+	u.recoveryHold.clear()
+	u.fastSingle.Reset()
+}
+
 // ClearManualSelection releases the pin and drops the cached fast node so
 // the next Dial uses live auto-select instead of the previously pinned proxy.
 func (u *URLTest) ClearManualSelection() {
 	cleared := u.selection.clear()
+	u.recoveryHold.clear()
 	u.fastNodeMux.Lock()
 	u.fastNode = nil
 	u.fastNodeMux.Unlock()
@@ -173,18 +182,27 @@ func (u *URLTest) fastWithSelection(touch bool) (C.Proxy, manualSelectionSnapsho
 
 func (u *URLTest) fast(touch bool) C.Proxy {
 	// Explicit connectivity order takes precedence over latency tolerance and
-	// the ten-second fastest-node cache, while retaining the user's manual pin.
+	// the ten-second fastest-node cache, while retaining the user's manual pin
+	// and a 2-minute anti-flap hold when failing over within the same order.
 	proxies := u.GetProxies(touch)
-	if first, ordered := u.firstRuntimeOrderedHealthy(proxies, u.testUrl); ordered {
+	if u.hasRuntimeOrder.Load() {
 		selection := u.selection.snapshot()
-		for _, proxy := range proxies {
-			if proxy.Name() == selection.name {
-				return proxy
+		if selection.name != "" {
+			for _, proxy := range proxies {
+				if proxy.Name() == selection.name {
+					return proxy
+				}
 			}
 		}
-		// The pinned node is missing from the group for now. Keep the pin and
-		// serve from the ordered list until the node is back.
-		if first != nil {
+		timeoutMs := u.TestTimeout
+		if timeoutMs <= 0 {
+			timeoutMs = 5000
+		}
+		if held := u.recoveryHold.current(proxies, u.testUrl, timeoutMs); held != nil {
+			return held
+		}
+		if first, _ := u.firstRuntimeOrderedHealthy(proxies, u.testUrl); first != nil {
+			u.recoveryHold.remember(first.Name())
 			return first
 		}
 	}

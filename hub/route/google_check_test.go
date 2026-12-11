@@ -605,3 +605,14 @@ func TestYouTubeCrossCheckIgnoresCountryPickerListAF(t *testing.T) {
 		t.Fatalf("expected country picker list with AF not to false-block clean node, got %+v", res)
 	}
 }
+
+func TestGoogleCheckPhaseTimeouts(t *testing.T) {
+	dialTimeout, tlsTimeout := googleCheckPhaseTimeouts(10 * time.Second)
+	if dialTimeout != 4*time.Second || tlsTimeout != 4*time.Second {
+		t.Fatalf("expected (4s, 4s) for 10s total, got (%v, %v)", dialTimeout, tlsTimeout)
+	}
+	dialTimeout, tlsTimeout = googleCheckPhaseTimeouts(2 * time.Second)
+	if dialTimeout != 2*time.Second || tlsTimeout != 2*time.Second {
+		t.Fatalf("expected (2s, 2s) for 2s total, got (%v, %v)", dialTimeout, tlsTimeout)
+	}
+}

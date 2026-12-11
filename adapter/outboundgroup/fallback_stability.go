@@ -15,7 +15,7 @@ type fallbackStability struct {
 func (s *fallbackStability) current(proxies []C.Proxy, url string, timeout int) C.Proxy {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if time.Now().After(s.until) {
+	if s.name == "" || time.Now().After(s.until) {
 		return nil
 	}
 	for _, proxy := range proxies {
@@ -24,6 +24,13 @@ func (s *fallbackStability) current(proxies []C.Proxy, url string, timeout int) 
 		}
 	}
 	return nil
+}
+
+func (s *fallbackStability) clear() {
+	s.mu.Lock()
+	s.name = ""
+	s.until = time.Time{}
+	s.mu.Unlock()
 }
 
 func (s *fallbackStability) remember(name string) {

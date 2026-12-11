@@ -240,13 +240,17 @@ func (f *Fallback) findAliveProxyWithSelection(touch bool) (C.Proxy, manualSelec
 		selection = manualSelectionSnapshot{}
 	}
 
-	// Keep a working replacement briefly before returning to a preferred node.
+	// Keep a working replacement briefly before returning to a flapping preferred node,
+	// including under runtime connectivity ordering. Explicit ReorderCachedProxies clears
+	// stable so fresh score orders take effect immediately.
+	if proxy := f.stable.current(proxies, f.testUrl, timeoutMs); proxy != nil {
+		return proxy, selection
+	}
 	if proxy, ordered := f.firstRuntimeOrderedHealthy(proxies, f.testUrl); ordered {
 		if proxy != nil {
+			f.stable.remember(proxy.Name())
 			return proxy, selection
 		}
-	} else if proxy := f.stable.current(proxies, f.testUrl, timeoutMs); proxy != nil {
-		return proxy, selection
 	}
 	// 自动模式：返回第一个可用的节点
 	for _, proxy := range proxies {
@@ -319,9 +323,17 @@ func (f *Fallback) NowIsManual() bool {
 	return f.selection.snapshot().name != ""
 }
 
+// ReorderCachedProxies reorders the cached proxy slice and clears the stability
+// hold so the newly ordered top healthy proxy takes effect immediately.
+func (f *Fallback) ReorderCachedProxies(orderedNames []string) {
+	f.GroupBase.ReorderCachedProxies(orderedNames)
+	f.stable.clear()
+}
+
 // ClearManualSelection clears the fixed selected node so the group auto-picks first alive.
 func (f *Fallback) ClearManualSelection() {
 	if f.selection.clear() {
+		f.stable.clear()
 		f.onManualSelectionCleared()
 	}
 }

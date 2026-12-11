@@ -27,6 +27,8 @@ const (
 	defaultGoogleCheckMillis = 10000
 	minGoogleCheckMillis     = 1500
 	maxGoogleCheckMillis     = 20000
+	maxGoogleDialTimeout     = 4 * time.Second
+	maxGoogleTLSTimeout      = 4 * time.Second
 	maxGoogleCheckBodyBytes  = 2 * 1024 * 1024
 	minFallbackBudget        = 1200 * time.Millisecond
 	minCrossCheckBudget      = 1500 * time.Millisecond
@@ -812,9 +814,16 @@ func parseGoogleCheckTimeout(raw string) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+func googleCheckPhaseTimeouts(total time.Duration) (dialTimeout, tlsTimeout time.Duration) {
+	dialTimeout = min(total, maxGoogleDialTimeout)
+	tlsTimeout = min(total, maxGoogleTLSTimeout)
+	return dialTimeout, tlsTimeout
+}
+
 func getProxyGoogleCheck(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	timeout := parseGoogleCheckTimeout(r.URL.Query().Get("timeout"))
+	dialTimeout, tlsTimeout := googleCheckPhaseTimeouts(timeout)
 	spec, err := parseGoogleProbeSpec(r.URL.Query())
 	if err != nil {
 		render.JSON(w, r, googleCheckResult{
@@ -851,9 +860,11 @@ func getProxyGoogleCheck(w http.ResponseWriter, r *http.Request) {
 			if err := meta.SetRemoteAddress(addr); err != nil {
 				return nil, err
 			}
-			return proxy.DialContext(dialCtx, &meta)
+			dctx, dcancel := context.WithTimeout(dialCtx, dialTimeout)
+			defer dcancel()
+			return proxy.DialContext(dctx, &meta)
 		},
-		TLSHandshakeTimeout: timeout,
+		TLSHandshakeTimeout: tlsTimeout,
 		TLSClientConfig:     tlsConfig,
 		ForceAttemptHTTP2:   true,
 		MaxIdleConnsPerHost: 2,

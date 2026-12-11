@@ -1,9 +1,11 @@
 package outboundgroup
 
 import (
+	"testing"
+	"time"
+
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
-	"testing"
 )
 
 func TestRuntimeOrderUsesFirstHealthySharedMember(t *testing.T) {
@@ -38,23 +40,56 @@ func TestRuntimeOrderUsesFirstHealthySharedMember(t *testing.T) {
 				if g.NowIsManual() {
 					t.Fatal("ordering created a pin")
 				}
-				// A later health result must take effect without reordering again.
+				// Failing preferred member immediately switches to healthy backup.
 				a.alive.Store(false)
-				if g.Now() != "second" {
-					t.Fatal("failed preferred member did not fail over")
+				if got := g.Now(); got != "second" {
+					t.Fatalf("failed preferred member did not fail over, got %s", got)
 				}
+				// A brief recovery during the 2-minute hold must not flap back immediately.
 				a.alive.Store(true)
-				if g.Now() != "first" {
-					t.Fatal("cached backup masked shared recovery")
+				if got := g.Now(); got != "second" {
+					t.Fatalf("immediate failback to flapping preferred member: got %s", got)
+				}
+				// Once the 2-minute hold expires, the preferred member is restored automatically.
+				switch typed := g.(type) {
+				case *Fallback:
+					typed.stable.mu.Lock()
+					typed.stable.until = time.Now().Add(-time.Second)
+					typed.stable.mu.Unlock()
+				case *URLTest:
+					typed.recoveryHold.mu.Lock()
+					typed.recoveryHold.until = time.Now().Add(-time.Second)
+					typed.recoveryHold.mu.Unlock()
+				}
+				if got := g.Now(); got != "first" {
+					t.Fatalf("preferred member not restored after hold expiry, got %s", got)
+				}
+				// Failing backup during an active hold still fails over immediately.
+				b.alive.Store(false)
+				if got := g.Now(); got != "first" {
+					t.Fatalf("failed backup did not fail over to first, got %s", got)
+				}
+				a.alive.Store(false)
+				b.alive.Store(true)
+				if got := g.Now(); got != "second" {
+					t.Fatalf("did not fail over to second when first failed, got %s", got)
+				}
+				// Re-establishing a hold on second: explicit ReorderCachedProxies clears hold immediately.
+				a.alive.Store(true)
+				if got := g.Now(); got != "second" {
+					t.Fatalf("expected hold on second before reorder, got %s", got)
 				}
 				g.ReorderCachedProxies([]string{"second", "first"})
-				if g.Now() != "second" {
-					t.Fatal("new order did not take effect")
+				if got := g.Now(); got != "second" {
+					t.Fatalf("new order did not take effect, got %s", got)
 				}
 				g.ReorderCachedProxies([]string{"first", "second"})
+				if got := g.Now(); got != "first" {
+					t.Fatalf("explicit reorder did not clear hold, got %s", got)
+				}
 				g.ForceSet("second")
-				if g.Now() != "second" {
-					t.Fatal("lost explicit manual choice")
+				if got := g.Now(); got != "second" {
+					t.Fatalf("lost explicit manual choice, got %s", got)
 				}
 			}
 		})
