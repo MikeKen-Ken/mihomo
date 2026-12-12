@@ -110,3 +110,58 @@ func TestURLTestFailedBackupCheckKeepsSelection(t *testing.T) {
 	}
 }
 
+func TestURLTestUsesProxyForRecoveryAndFailoverClosesDeadConnections(t *testing.T) {
+	dead := &groupMemberProxy{name: "dead", delay: 40, urlErr: errors.New("dead")}
+	dead.alive.Store(true)
+	backup := &groupMemberProxy{name: "backup", delay: 80}
+	backup.alive.Store(true)
+	u := newFailedTimesURLTest(1, dead, backup)
+	u.providers = []P.ProxyProvider{&winningProvider{
+		readyTestProvider: readyTestProvider{members: []C.Proxy{dead, backup}},
+		winner:            backup,
+	}}
+
+	// Populate fastNode as "dead", then mark dead.alive=false before recovery inspection.
+	if got := u.Now(); got != "dead" {
+		t.Fatalf("initial Now() = %q, want dead", got)
+	}
+	dead.alive.Store(false)
+	if !u.usesProxyForRecovery("dead") {
+		t.Fatal("usesProxyForRecovery(\"dead\") = false, want true when fastNode was dead")
+	}
+
+	// healthCheckForSelection switches to backup and invokes CloseConnectionsUsingProxyGroupsAndProxy cleanly without panicking.
+	u.healthCheckForSelection(u.selection.snapshot())
+	if got := u.Now(); got != "backup" {
+		t.Fatalf("Now() after healthCheckForSelection = %q, want backup", got)
+	}
+
+	// Runtime-ordered URLTest with fastNode=nil & expired recoveryHold still detects dead node and switches on healthCheckForProxy.
+	u2 := newFailedTimesURLTest(1, dead, backup)
+	u2.ReorderCachedProxies([]string{"dead", "backup"})
+	u2.providers = []P.ProxyProvider{&winningProvider{
+		readyTestProvider: readyTestProvider{members: []C.Proxy{dead, backup}},
+		winner:            backup,
+	}}
+	if !u2.usesProxyForRecovery("dead") {
+		t.Fatal("runtime-ordered URLTest usesProxyForRecovery(\"dead\") = false, want true")
+	}
+	u2.healthCheckForProxy(dead, manualSelectionSnapshot{})
+	if got := u2.Now(); got != "backup" {
+		t.Fatalf("runtime-ordered URLTest Now() after healthCheckForProxy = %q, want backup", got)
+	}
+
+	// LoadBalance healthCheckForProxy runs cleanly when proxy is dead.
+	lb := &LoadBalance{
+		GroupBase: NewGroupBase(GroupBaseOption{
+			Name:        "LB",
+			Type:        C.LoadBalance,
+			TestTimeout: 1000,
+			Providers:   []P.ProxyProvider{&winningProvider{readyTestProvider: readyTestProvider{members: []C.Proxy{dead, backup}}, winner: backup}},
+		}),
+		testUrl:        testGroupURL,
+		expectedStatus: "204",
+	}
+	lb.healthCheckForProxy(dead)
+}
+

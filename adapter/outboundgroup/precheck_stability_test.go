@@ -92,3 +92,50 @@ func TestDoubleProbeFailureNotVetoedByTrafficOnSecondProbe(t *testing.T) {
 		t.Fatalf("failovers = %d, want 1 even when traffic trickled during confirmation probe", failures.Load())
 	}
 }
+
+type slowConfirmPrecheckProxy struct {
+	C.Proxy
+	mu               sync.Mutex
+	seenDeadlinesMs  []int64
+}
+
+func (p *slowConfirmPrecheckProxy) Name() string { return "ai-proxy" }
+func (p *slowConfirmPrecheckProxy) URLTest(ctx context.Context, url string, _ utils.IntRanges[uint16]) (uint16, error) {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		p.mu.Lock()
+		p.seenDeadlinesMs = append(p.seenDeadlinesMs, time.Until(deadline).Milliseconds())
+		p.mu.Unlock()
+	}
+	if url == "https://primary.example/204" {
+		return 0, errors.New("primary timeout")
+	}
+	return 25, nil
+}
+
+func TestMaxConnectTimesVetoedByRecentTrafficAndUsesFloorConfirmTimeout(t *testing.T) {
+	// 1) Recent traffic within 10s before check start vetoes max-connect-times failover.
+	gb := NewGroupBase(GroupBaseOption{Name: "Google", Type: C.Fallback, TestTimeout: 100})
+	gb.traffic.record("endpoint-proxy")
+	var failures atomic.Int32
+	gb.scheduleCurrentProxyPreHealthCheck(&endpointPrecheckProxy{allFail: true}, "https://unavailable.example/probe", "204", "max-connect-times", false, proxyPrecheckCallbacks{
+		onFailure: func() { failures.Add(1) },
+	})
+	waitForCondition(t, time.Second, func() bool { return !gb.connectTesting.Load() })
+	if failures.Load() != 0 {
+		t.Fatalf("max-connect-times triggered failover despite recent traffic within 10s window")
+	}
+
+	// 2) When no recent traffic exists, max-connect-times confirmation probe uses >= 5000ms timeout.
+	gb2 := NewGroupBase(GroupBaseOption{Name: "Google", Type: C.Fallback, TestTimeout: 2000})
+	p := &slowConfirmPrecheckProxy{}
+	gb2.scheduleCurrentProxyPreHealthCheck(p, "https://primary.example/204", "204", "max-connect-times", false, proxyPrecheckCallbacks{
+		onFailure: func() {},
+	})
+	waitForCondition(t, time.Second, func() bool { return !gb2.connectTesting.Load() })
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.seenDeadlinesMs) < 2 || p.seenDeadlinesMs[1] < 4000 {
+		t.Fatalf("confirmation probe deadline = %v ms, want >= 5000ms floor for max-connect-times", p.seenDeadlinesMs)
+	}
+}

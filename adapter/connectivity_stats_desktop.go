@@ -337,6 +337,31 @@ func recordDesktopConnectivityStats(proxyName string, delay int, timeoutMs int) 
 	})
 }
 
+func recordDesktopConnectivityStatsAsync(proxyName string, delay int, timeoutMs int) {
+	switch proxyName {
+	case "", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return
+	}
+	if delay == -2 || delay == -1 {
+		return
+	}
+
+	effectiveTimeout := timeoutMs
+	if effectiveTimeout <= 0 {
+		effectiveTimeout = desktopDefaultPenaltyDelayMs
+	}
+	isSuccess := delay > 0 && delay < effectiveTimeout
+
+	desktopStatsWriter.recordAsync(desktopStatsSample{
+		name: proxyName, delay: delay, timeout: effectiveTimeout,
+		success: isSuccess, at: time.Now(),
+	})
+}
+
+func FlushDesktopConnectivityStats() {
+	desktopStatsWriter.flush()
+}
+
 // Read the latest UI reset/sync state under the cross-process lock. Callers
 // are acknowledged only after the entire batch has finished writing.
 func persistDesktopStatsBatch(samples []desktopStatsSample) {

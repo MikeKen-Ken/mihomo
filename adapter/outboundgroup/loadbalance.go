@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"golang.org/x/net/publicsuffix"
 )
@@ -86,13 +87,14 @@ func jumpHash(key uint64, buckets int32) int32 {
 // DialContext implements C.ProxyAdapter
 func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
 	proxy := lb.Unwrap(metadata, true)
+	cb := func() { lb.healthCheckForProxy(proxy) }
 	c, err = proxy.DialContext(ctx, metadata)
 	needHandshake := err == nil && N.NeedHandshake(c)
 
 	if err == nil {
 		c.AppendToChains(lb)
 	} else {
-		lb.onDialFailed(ctx, proxy.Type(), err, proxy, lb.testUrl, lb.expectedStatus, lb.healthCheck)
+		lb.onDialFailed(ctx, proxy.Type(), err, proxy, lb.testUrl, lb.expectedStatus, cb)
 	}
 
 	if needHandshake {
@@ -100,12 +102,12 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
 			if err == nil {
 				lb.onDialSuccess()
 			} else {
-				lb.onDialFailed(ctx, proxy.Type(), err, proxy, lb.testUrl, lb.expectedStatus, lb.healthCheck)
+				lb.onDialFailed(ctx, proxy.Type(), err, proxy, lb.testUrl, lb.expectedStatus, cb)
 			}
 		})
 	}
 	if err == nil {
-		c = lb.observePostConnectFailure(ctx, c, proxy.Type(), proxy, lb.testUrl, lb.expectedStatus, needHandshake, lb.healthCheck)
+		c = lb.observePostConnectFailure(ctx, c, proxy.Type(), proxy, lb.testUrl, lb.expectedStatus, needHandshake, cb)
 	}
 
 	return
@@ -120,21 +122,39 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
 	}()
 
 	proxy := lb.Unwrap(metadata, true)
+	cb := func() { lb.healthCheckForProxy(proxy) }
 	pc, err = proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc = lb.observePacketTraffic(ctx, pc, proxy)
 	} else {
-		lb.onDialFailed(ctx, proxy.Type(), err, proxy, lb.testUrl, lb.expectedStatus, lb.healthCheck)
+		lb.onDialFailed(ctx, proxy.Type(), err, proxy, lb.testUrl, lb.expectedStatus, cb)
 	}
 	return pc, err
 }
 
 func (lb *LoadBalance) CountRequest(metadata *C.Metadata) {
-	lb.onRequestAttempt(lb.Unwrap(metadata, false), lb.testUrl, lb.expectedStatus, lb.healthCheck)
+	proxy := lb.Unwrap(metadata, false)
+	lb.onRequestAttempt(proxy, lb.testUrl, lb.expectedStatus, func() { lb.healthCheckForProxy(proxy) })
+}
+
+func (lb *LoadBalance) hasMember(proxyName string) bool {
+	for _, p := range lb.GetProxies(false) {
+		if p.Name() == proxyName {
+			return true
+		}
+	}
+	return false
 }
 
 func (lb *LoadBalance) healthCheck() {
 	lb.GroupBase.healthCheck(lb.testUrl, lb.expectedStatus)
+}
+
+func (lb *LoadBalance) healthCheckForProxy(proxy C.Proxy) {
+	lb.GroupBase.healthCheck(lb.testUrl, lb.expectedStatus)
+	if proxy != nil && proxy.Name() != "" && !proxy.AliveForTestUrl(lb.testUrl) {
+		statistic.DefaultManager.CloseConnectionsUsingProxyGroupsAndProxy([]string{lb.Name()}, proxy.Name())
+	}
 }
 
 // SupportUDP implements C.ProxyAdapter

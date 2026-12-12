@@ -24,7 +24,7 @@ const (
 	// 失败计数的滑动窗口
 	healFailureWindow = 5 * time.Second
 	// 恢复后的静默期必须覆盖默认 DNS 查询超时，避免旧请求尚未退出时重复恢复
-	healGracePeriod = 10 * time.Second
+	healGracePeriod = 15 * time.Second
 	// 在此时间内再次恢复时记录为持续故障，便于区分新的独立故障
 	healRetryWindow = 60 * time.Second
 )

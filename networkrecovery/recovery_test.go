@@ -45,7 +45,17 @@ func TestPersistentDNSFailureRecommendsProcessRestart(t *testing.T) {
 
 	manager.Recover(Request{Kind: KindDNSFailure})
 	now = now.Add(15 * time.Second)
-	manager.Recover(Request{Kind: KindDNSFailure})
+	second := manager.Recover(Request{Kind: KindDNSFailure})
+	if second.RestartRecommended || second.Action != "route-reset" {
+		t.Fatalf("second recovery = %#v, want route-reset without restart", second)
+	}
+	// Too soon (< dnsRestartMinInterval 20s) must NOT recommend process restart yet.
+	now = now.Add(10 * time.Second)
+	tooSoon := manager.Recover(Request{Kind: KindDNSFailure})
+	if tooSoon.RestartRecommended {
+		t.Fatalf("recovery within 10s prematurely recommended restart: %#v", tooSoon)
+	}
+
 	now = now.Add(15 * time.Second)
 	report := manager.Recover(Request{Kind: KindDNSFailure})
 	if !report.RestartRecommended || report.Action != "route-reset" {
@@ -54,6 +64,19 @@ func TestPersistentDNSFailureRecommendsProcessRestart(t *testing.T) {
 	if status := manager.Status(); status.Sequence != report.Sequence || !status.RestartRecommended {
 		t.Fatalf("recovery status = %#v", status)
 	}
+
+	// If failures keep arriving across >60s from the first route-reset, the window resets and restarts the cycle cleanly.
+	now = now.Add(40 * time.Second)
+	resetWin := manager.Recover(Request{Kind: KindDNSFailure})
+	if resetWin.RestartRecommended {
+		t.Fatalf("expired >60s window should reset cycle before next restart, got %#v", resetWin)
+	}
+	now = now.Add(25 * time.Second)
+	reEscalated := manager.Recover(Request{Kind: KindDNSFailure})
+	if !reEscalated.RestartRecommended {
+		t.Fatalf("expected RestartRecommended=true after new cycle >=20s, got %#v", reEscalated)
+	}
+
 	manager.MarkHealthy()
 	if status := manager.Status(); status.RestartRecommended || status.Action != "healthy" {
 		t.Fatalf("healthy recovery status = %#v", status)

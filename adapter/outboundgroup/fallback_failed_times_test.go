@@ -188,3 +188,44 @@ func TestStaleFallbackPrecheckDoesNotClearNewerSelection(t *testing.T) {
 	}
 }
 
+type fallbackProxyWrapper struct {
+	C.Proxy
+	adapter C.ProxyAdapter
+}
+
+func (w *fallbackProxyWrapper) Adapter() C.ProxyAdapter { return w.adapter }
+
+func TestSharedNodeDeathDetectsSiblingFallbackGroupsSharingSameTestURL(t *testing.T) {
+	dead := &groupMemberProxy{name: "node-a", delay: 40, urlDelay: 40}
+	dead.alive.Store(true)
+	backup := &groupMemberProxy{name: "node-b", delay: 80, urlDelay: 80}
+	backup.alive.Store(true)
+
+	autoGroup := newTestFallback(1, dead, backup)
+	googleGroup := newTestFallback(1, dead, backup)
+	googleGroup.GroupBase = NewGroupBase(GroupBaseOption{
+		Name:                 "Google",
+		Type:                 C.Fallback,
+		TestTimeout:          1000,
+		FailureResetInterval: 5000,
+		MaxFailedTimes:       1,
+	})
+	googleGroup.selectionPersistence = nil
+	googleGroup.providerProxies = []C.Proxy{dead, backup}
+
+	// Simulate groupbase.go:470 marking node-a dead under the shared testURL BEFORE calling Fallback.
+	dead.alive.Store(false)
+
+	allProxies := map[string]C.Proxy{
+		"Auto":   &fallbackProxyWrapper{adapter: autoGroup},
+		"Google": &fallbackProxyWrapper{adapter: googleGroup},
+	}
+	targets, _ := autoGroup.groupsUsingProxyForRecovery(dead, manualSelectionSnapshot{}, allProxies)
+	if len(targets) != 2 {
+		t.Fatalf("affected Fallback groups = %d, want 2 (both Auto and Google); sibling was missed!", len(targets))
+	}
+	if held := googleGroup.stable.rememberedName(); held != "" {
+		t.Fatalf("sibling Google group prematurely locked %q for 2 minutes during detection", held)
+	}
+}
+

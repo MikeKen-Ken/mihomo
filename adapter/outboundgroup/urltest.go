@@ -14,6 +14,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/networkrecovery"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 type urlTestOption func(*URLTest)
@@ -89,7 +90,7 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 	callbacks := proxyPrecheckCallbacks{
 		// Keep the manual selection when its diagnostic probe succeeds.
 		onFailure: func() {
-			u.healthCheckForSelection(selection)
+			u.healthCheckForProxy(proxy, selection)
 		},
 	}
 	c, err = proxy.DialContext(ctx, metadata)
@@ -126,7 +127,7 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	} else {
 		u.onDialFailedWithCallbacks(ctx, proxy.Type(), err, proxy, u.testUrl, u.expectedStatus, proxyPrecheckCallbacks{
 			onFailure: func() {
-				u.healthCheckForSelection(selection)
+				u.healthCheckForProxy(proxy, selection)
 			},
 		})
 	}
@@ -137,7 +138,7 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 func (u *URLTest) CountRequest(metadata *C.Metadata) {
 	proxy, selection := u.fastWithSelection(true)
 	u.onRequestAttempt(proxy, u.testUrl, u.expectedStatus, func() {
-		u.healthCheckForSelection(selection)
+		u.healthCheckForProxy(proxy, selection)
 	})
 }
 
@@ -150,10 +151,43 @@ func (u *URLTest) healthCheck() {
 	u.healthCheckForSelection(u.selection.snapshot())
 }
 
+func (u *URLTest) usesProxyForRecovery(proxyName string) bool {
+	if sel := u.selection.snapshot().name; sel != "" {
+		return sel == proxyName
+	}
+	if held := u.recoveryHold.rememberedName(); held != "" {
+		return held == proxyName
+	}
+	u.fastNodeMux.Lock()
+	fast := u.fastNode
+	u.fastNodeMux.Unlock()
+	if fast != nil {
+		return fast.Name() == proxyName
+	}
+	if u.hasRuntimeOrder.Load() {
+		for _, p := range u.GetProxies(false) {
+			if p.Name() == proxyName || p.AliveForTestUrl(u.testUrl) {
+				return p.Name() == proxyName
+			}
+		}
+	}
+	return false
+}
+
 // healthCheckForSelection never releases the user's pin. Only an explicit
 // ClearManualSelection call from the user may do that.
 func (u *URLTest) healthCheckForSelection(selection manualSelectionSnapshot) {
+	u.healthCheckForProxy(nil, selection)
+}
+
+func (u *URLTest) healthCheckForProxy(failedProxy C.Proxy, selection manualSelectionSnapshot) {
 	started, previous := time.Now(), selection.name
+	if previous == "" && failedProxy != nil {
+		previous = failedProxy.Name()
+	}
+	if previous == "" {
+		previous = u.recoveryHold.rememberedName()
+	}
 	u.fastNodeMux.Lock()
 	if previous == "" && u.fastNode != nil {
 		previous = u.fastNode.Name()
@@ -167,6 +201,7 @@ func (u *URLTest) healthCheckForSelection(selection manualSelectionSnapshot) {
 	u.fastSingle.Reset()
 	if previous != "" && candidate.Name() != previous && u.selection.snapshot().name == "" {
 		networkrecovery.RecordEvent("switch", started)
+		statistic.DefaultManager.CloseConnectionsUsingProxyGroupsAndProxy([]string{u.Name()}, previous)
 	}
 }
 

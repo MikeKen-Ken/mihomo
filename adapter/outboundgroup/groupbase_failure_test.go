@@ -3,11 +3,13 @@ package outboundgroup
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -326,4 +328,98 @@ func TestMaxFailedTimesSuccessCooldownPreventsRepeatedPrecheckStorm(t *testing.T
 	gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyA, "https://www.gstatic.com/generate_204", "204", func() {})
 	gb.onDialFailed(context.Background(), C.Shadowsocks, dialErr, proxyA, "https://www.gstatic.com/generate_204", "204", func() {})
 	waitForCondition(t, time.Second, func() bool { return !gb.connectTesting.Load() && proxyA.calls.Load() == 2 })
+}
+
+type scriptedExtendedConn struct {
+	N.ExtendedConn
+	readChunks [][]byte
+	readErr    error
+	writeErr   error
+	idx        int
+}
+
+func (c *scriptedExtendedConn) Read(b []byte) (int, error) {
+	if c.idx < len(c.readChunks) {
+		n := copy(b, c.readChunks[c.idx])
+		c.idx++
+		return n, nil
+	}
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+	return 0, io.EOF
+}
+
+func (c *scriptedExtendedConn) Write(b []byte) (int, error) {
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	return len(b), nil
+}
+
+func (c *scriptedExtendedConn) Chains() C.Chain           { return nil }
+func (c *scriptedExtendedConn) AppendToChains(C.ProxyAdapter) {}
+func (c *scriptedExtendedConn) ProviderChains() C.Chain   { return nil }
+func (c *scriptedExtendedConn) RemoteDestination() string { return "" }
+
+var _ C.Conn = (*scriptedExtendedConn)(nil)
+
+func TestPostConnectFailureDisarmsAfterDataReceived(t *testing.T) {
+	gb := NewGroupBase(GroupBaseOption{Name: "test-group", Type: C.Fallback})
+	proxy := &countingHealthyProxy{name: "proxy-a"}
+
+	// Case 1: Error BEFORE receiving any byte triggers callback.
+	var preDataCallbacks atomic.Int32
+	preConn := gb.observePostConnectFailure(
+		context.Background(),
+		&scriptedExtendedConn{readErr: errors.New("read tcp: connection reset by peer")},
+		C.Shadowsocks,
+		proxy,
+		"https://www.gstatic.com/generate_204",
+		"204",
+		false,
+		func() { preDataCallbacks.Add(1) },
+	)
+	var preCheckCalls atomic.Int32
+	_ = N.NeedHandshake(preConn)
+	buf := make([]byte, 16)
+	_, err := preConn.Read(buf)
+	if err == nil {
+		t.Fatal("expected pre-data reset error")
+	}
+	_ = preCheckCalls
+	waitForCondition(t, time.Second, func() bool {
+		gb.failedTestMux.Lock()
+		defer gb.failedTestMux.Unlock()
+		return gb.failedTimes == 1
+	})
+
+	// Case 2: Once data is received, subsequent idle RST / broken pipe is ignored.
+	gb2 := NewGroupBase(GroupBaseOption{Name: "test-group-2", Type: C.Fallback})
+	postConn := gb2.observePostConnectFailure(
+		context.Background(),
+		&scriptedExtendedConn{
+			readChunks: [][]byte{[]byte("HTTP/1.1 200 OK\r\n\r\n")},
+			readErr:    errors.New("read tcp: connection reset by peer"),
+			writeErr:   errors.New("write tcp: broken pipe"),
+		},
+		C.Shadowsocks,
+		proxy,
+		"https://www.gstatic.com/generate_204",
+		"204",
+		false,
+		func() {},
+	)
+	n, err := postConn.Read(buf)
+	if err != nil || n == 0 {
+		t.Fatalf("first read = (%d, %v), want data", n, err)
+	}
+	_, _ = postConn.Read(buf)
+	_, _ = postConn.Write([]byte("ping"))
+
+	gb2.failedTestMux.Lock()
+	defer gb2.failedTestMux.Unlock()
+	if gb2.failedTimes != 0 {
+		t.Fatalf("failedTimes after post-data RST/broken-pipe = %d, want 0 (must disarm on received data)", gb2.failedTimes)
+	}
 }

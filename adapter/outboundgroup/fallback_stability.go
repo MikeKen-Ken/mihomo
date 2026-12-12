@@ -33,6 +33,15 @@ func (s *fallbackStability) clear() {
 	s.mu.Unlock()
 }
 
+func (s *fallbackStability) rememberedName() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.name == "" || time.Now().After(s.until) {
+		return ""
+	}
+	return s.name
+}
+
 func (s *fallbackStability) remember(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

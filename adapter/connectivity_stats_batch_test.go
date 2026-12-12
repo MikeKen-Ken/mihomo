@@ -381,3 +381,28 @@ func TestDesktopStatsThroughputOnlySerializesEmptyDaysAndMalformedV2Preserved(t 
 		}
 	}
 }
+
+func TestDesktopStatsAsyncDoesNotBlockOnMutexAndFlushesOnDemand(t *testing.T) {
+	statsTestHome(t)
+
+	desktopStatsMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		recordDesktopConnectivityStatsAsync("async-desktop-node", 0, 5000)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		desktopStatsMu.Unlock()
+		t.Fatal("recordDesktopConnectivityStatsAsync blocked while desktopStatsMu was held")
+	}
+	desktopStatsMu.Unlock()
+
+	FlushDesktopConnectivityStats()
+	data := desktopLoadStatsFromDisk().Data
+	counts := data["async-desktop-node"].Days[desktopTodayKey(time.Now())]
+	if counts.Failure != 1 || counts.DelaySum != desktopDefaultPenaltyDelayMs {
+		t.Fatalf("async desktop sample after flush = %+v, want f=1 ds=%d", counts, desktopDefaultPenaltyDelayMs)
+	}
+}

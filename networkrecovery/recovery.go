@@ -8,6 +8,7 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 type Kind string
@@ -20,8 +21,9 @@ const (
 )
 
 const (
-	dnsEscalationWindow  = 60 * time.Second
-	fullRecoveryDebounce = time.Second
+	dnsEscalationWindow   = 60 * time.Second
+	dnsRestartMinInterval = 20 * time.Second
+	fullRecoveryDebounce  = time.Second
 )
 
 type Request struct {
@@ -54,8 +56,11 @@ func (coreActions) resetDNS() {
 
 func (coreActions) resetRoute() (int, error) {
 	tunnel.CloseAllConnections()
-	err := resolver.FlushFakeIP()
-	return tunnel.ResetNetworkState(), err
+	// Clear DNS cache and reset upstream DNS connections without flushing the Fake-IP pool;
+	// wiping Fake-IP resets the cursor to 198.18.0.3 and causes reverse-lookup failures and IP reuse collisions.
+	resolver.ClearCache()
+	resolver.ResetConnection()
+	return tunnel.ResetNetworkState(), nil
 }
 
 type Manager struct {
@@ -76,6 +81,10 @@ func newManager(actions recoveryActions, now func() time.Time) *Manager {
 }
 
 var defaultManager = newManager(coreActions{}, time.Now)
+
+func init() {
+	statistic.SetTrafficHealthyObserver(MarkTrafficHealthy)
+}
 
 func Recover(request Request) Report {
 	return defaultManager.Recover(request)
@@ -154,9 +163,12 @@ func (m *Manager) Recover(request Request) Report {
 		recentTraffic := !m.lastTrafficSuccessAt.IsZero() && now.Sub(m.lastTrafficSuccessAt) < 30*time.Second
 		if !recentTraffic && !m.lastDNSFailureAt.IsZero() && now.Sub(m.lastDNSFailureAt) <= dnsEscalationWindow {
 			restartRecommended := !m.lastDNSFullRecoveryAt.IsZero() &&
+				now.Sub(m.lastDNSFullRecoveryAt) >= dnsRestartMinInterval &&
 				now.Sub(m.lastDNSFullRecoveryAt) <= dnsEscalationWindow
 			report = m.fullRecovery(now, request, restartRecommended)
-			m.lastDNSFullRecoveryAt = now
+			if m.lastDNSFullRecoveryAt.IsZero() || now.Sub(m.lastDNSFullRecoveryAt) > dnsEscalationWindow {
+				m.lastDNSFullRecoveryAt = now
+			}
 		} else {
 			m.actions.resetDNS()
 			report.Action = "dns-reset"

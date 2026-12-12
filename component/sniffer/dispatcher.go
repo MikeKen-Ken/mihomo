@@ -209,11 +209,9 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 			_, err := conn.Peek(1)
 			_ = conn.SetReadDeadline(time.Time{})
 			if err != nil {
-				_, ok := err.(*net.OpError)
-				if ok {
-					sd.cacheSniffFailed(metadata)
-					log.Errorln("[嗅探] [%s] [%s] 可能尚未发送数据，可考虑加入 skip", metadata.DstIP, s.Protocol())
-					_ = conn.Close()
+				var opErr *net.OpError
+				if errors.As(err, &opErr) {
+					log.Debugln("[嗅探] [%s] [%s] 首包超时或未就绪，回退直通路由: %v", metadata.DstIP, s.Protocol(), err)
 				}
 
 				return "", false, err

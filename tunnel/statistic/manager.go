@@ -36,8 +36,9 @@ type Manager struct {
 	downloadBlip     atomic.Int64
 	uploadTotal      atomic.Int64
 	downloadTotal    atomic.Int64
-	coarseUnixNano   atomic.Int64
-	pid              int32
+	coarseUnixNano       atomic.Int64
+	lastTrafficHealthyNs atomic.Int64
+	pid                  int32
 	memory           atomic.Uint64
 }
 
@@ -190,6 +191,24 @@ func (m *Manager) PushUploaded(size int64) {
 func (m *Manager) PushDownloaded(size int64) {
 	m.downloadTemp.Add(size)
 	m.downloadTotal.Add(size)
+}
+
+func (m *Manager) notifyTrafficHealthy() {
+	if m == nil {
+		return
+	}
+	observer := getTrafficHealthyObserver()
+	if observer == nil {
+		return
+	}
+	nowNs := m.CoarseUnixNano()
+	prevNs := m.lastTrafficHealthyNs.Load()
+	if prevNs != 0 && nowNs-prevNs < int64(time.Second) {
+		return
+	}
+	if m.lastTrafficHealthyNs.CompareAndSwap(prevNs, nowNs) {
+		observer()
+	}
 }
 
 func (m *Manager) Now() (up int64, down int64) {

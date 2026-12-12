@@ -114,9 +114,9 @@ func (f *Fallback) healthCheckForProxy(proxy C.Proxy, selection manualSelectionS
 	}
 
 	proxyName := proxy.Name()
-	targets := f.fallbackGroupsUsingProxy(proxyName, selection)
-	groupNames := make([]string, 0, len(targets))
-	groupNamesLog := make([]string, 0, len(targets))
+	targets, extraGroups := f.groupsUsingProxyForRecovery(proxy, selection, tunnel.Proxies())
+	groupNames := make([]string, 0, len(targets)+len(extraGroups))
+	groupNamesLog := make([]string, 0, len(targets)+len(extraGroups))
 	for _, target := range targets {
 		started := time.Now()
 		if target.group != f && target.group.testUrl != f.testUrl {
@@ -139,6 +139,10 @@ func (f *Fallback) healthCheckForProxy(proxy C.Proxy, selection manualSelectionS
 		groupNames = append(groupNames, target.group.Name())
 		groupNamesLog = append(groupNamesLog, target.group.Name())
 	}
+	for _, extraName := range extraGroups {
+		groupNames = append(groupNames, extraName)
+		groupNamesLog = append(groupNamesLog, extraName)
+	}
 	log.Warnln("[应用] fallback 范围健康检测\ttriggerGroup=%s\tproxy=%s\taffectedGroups=%s", f.Name(), proxyName, strings.Join(groupNamesLog, ","))
 	closed := statistic.DefaultManager.CloseConnectionsUsingProxyGroupsAndProxy(groupNames, proxyName)
 	log.Warnln("[应用] fallback 范围关闭连接\ttriggerGroup=%s\tproxy=%s\taffectedGroups=%s\tclosed=%d", f.Name(), proxyName, strings.Join(groupNamesLog, ","), closed)
@@ -149,25 +153,113 @@ type fallbackHealthCheckTarget struct {
 	selection manualSelectionSnapshot
 }
 
-func (f *Fallback) fallbackGroupsUsingProxy(proxyName string, selection manualSelectionSnapshot) []fallbackHealthCheckTarget {
-	groups := []fallbackHealthCheckTarget{{group: f, selection: selection}}
-	seen := map[*Fallback]struct{}{f: {}}
-	for _, proxy := range tunnel.Proxies() {
-		group, ok := proxy.Adapter().(*Fallback)
-		if !ok {
-			continue
+func (f *Fallback) usesProxyForRecovery(proxyName string) (bool, manualSelectionSnapshot) {
+	proxies := f.GetProxies(false)
+	selection := f.selection.snapshot()
+	if selection.name != "" {
+		for _, p := range proxies {
+			if p.Name() == selection.name {
+				return selection.name == proxyName, selection
+			}
 		}
-		if _, ok := seen[group]; ok {
-			continue
-		}
-		current, currentSelection := group.findAliveProxyWithSelection(false)
-		if current == nil || current.Name() != proxyName {
-			continue
-		}
-		seen[group] = struct{}{}
-		groups = append(groups, fallbackHealthCheckTarget{group: group, selection: currentSelection})
+		selection = manualSelectionSnapshot{}
 	}
-	return groups
+
+	if held := f.stable.rememberedName(); held != "" {
+		for _, p := range proxies {
+			if p.Name() == held && (p.Name() == proxyName || p.AliveForTestUrl(f.testUrl)) {
+				return held == proxyName, selection
+			}
+		}
+	}
+
+	if first, ordered := f.firstRuntimeOrderedHealthyOrTarget(proxies, f.testUrl, proxyName); ordered {
+		if first != nil {
+			return first.Name() == proxyName, selection
+		}
+	}
+
+	timeoutMs := f.TestTimeout
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+	for _, p := range proxies {
+		if p.Name() == proxyName || (p.AliveForTestUrl(f.testUrl) && int(p.LastDelayForTestUrl(f.testUrl)) <= timeoutMs) {
+			return p.Name() == proxyName, selection
+		}
+	}
+	return false, selection
+}
+
+func (f *Fallback) firstRuntimeOrderedHealthyOrTarget(proxies []C.Proxy, testURL string, targetName string) (C.Proxy, bool) {
+	if !f.hasRuntimeOrder.Load() {
+		return nil, false
+	}
+	for _, p := range proxies {
+		if p.Name() == targetName || p.AliveForTestUrl(testURL) {
+			return p, true
+		}
+	}
+	return nil, true
+}
+
+func (f *Fallback) fallbackGroupsUsingProxy(proxyName string, selection manualSelectionSnapshot) []fallbackHealthCheckTarget {
+	targets, _ := f.groupsUsingProxyForRecovery(&fallbackProxyLookup{name: proxyName}, selection, tunnel.Proxies())
+	return targets
+}
+
+type fallbackProxyLookup struct {
+	C.Proxy
+	name string
+}
+
+func (p *fallbackProxyLookup) Name() string { return p.name }
+
+func (f *Fallback) groupsUsingProxyForRecovery(targetProxy C.Proxy, selection manualSelectionSnapshot, allProxies map[string]C.Proxy) ([]fallbackHealthCheckTarget, []string) {
+	proxyName := ""
+	if targetProxy != nil {
+		proxyName = targetProxy.Name()
+	}
+	groups := []fallbackHealthCheckTarget{{group: f, selection: selection}}
+	seenFallback := map[*Fallback]struct{}{f: {}}
+	var extraGroups []string
+	seenExtra := map[string]struct{}{}
+	for _, proxy := range allProxies {
+		switch group := proxy.Adapter().(type) {
+		case *Fallback:
+			if _, ok := seenFallback[group]; ok {
+				continue
+			}
+			uses, currentSelection := group.usesProxyForRecovery(proxyName)
+			if !uses {
+				continue
+			}
+			seenFallback[group] = struct{}{}
+			groups = append(groups, fallbackHealthCheckTarget{group: group, selection: currentSelection})
+		case *URLTest:
+			if group.usesProxyForRecovery(proxyName) {
+				if group.testUrl != f.testUrl {
+					recordProbeHealth(targetProxy, group.testUrl, 0, false)
+				}
+				group.fastSingle.Reset()
+				if _, ok := seenExtra[group.Name()]; !ok {
+					seenExtra[group.Name()] = struct{}{}
+					extraGroups = append(extraGroups, group.Name())
+				}
+			}
+		case *LoadBalance:
+			if group.hasMember(proxyName) {
+				if group.testUrl != f.testUrl {
+					recordProbeHealth(targetProxy, group.testUrl, 0, false)
+				}
+				if _, ok := seenExtra[group.Name()]; !ok {
+					seenExtra[group.Name()] = struct{}{}
+					extraGroups = append(extraGroups, group.Name())
+				}
+			}
+		}
+	}
+	return groups, extraGroups
 }
 
 // SupportUDP implements C.ProxyAdapter

@@ -91,5 +91,5 @@ func NotifyProxyGroupRefresh(groupName string) {
 }
 
 var recordFailedTimesConnectivity = func(proxyName string, delay int, timeoutMs int) {
-	delegate.RecordProxyConnectivityTest(proxyName, delay, timeoutMs)
+	delegate.RecordProxyConnectivityTestAsync(proxyName, delay, timeoutMs)
 }

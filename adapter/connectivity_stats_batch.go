@@ -7,8 +7,11 @@ import (
 	"time"
 )
 
-const desktopStatsBatchLimit = 64
-const desktopStatsBatchWindow = 2 * time.Millisecond
+const (
+	desktopStatsBatchLimit  = 64
+	desktopStatsBatchWindow = 2 * time.Millisecond
+	desktopAsyncFlushDelay  = 15 * time.Second
+)
 
 type desktopStatsSample struct {
 	name           string
@@ -19,12 +22,15 @@ type desktopStatsSample struct {
 }
 
 type desktopStatsRequest struct {
-	sample desktopStatsSample
-	done   chan struct{}
+	sample    desktopStatsSample
+	done      chan struct{}
+	flushOnly bool
 }
 
 type desktopStatsBatchWriter struct {
 	once     sync.Once
+	started  sync.Mutex
+	isUp     bool
 	requests chan desktopStatsRequest
 }
 
@@ -33,9 +39,12 @@ var desktopStatsWriter desktopStatsBatchWriter
 func (w *desktopStatsBatchWriter) ensureStarted() {
 	w.once.Do(func() {
 		// At most 64 queued and 64 in the current transaction. Producers
-		// apply backpressure, and no completed URLTest has a deferred write.
+		// apply backpressure for sync writes, while async writes never block callers.
 		w.requests = make(chan desktopStatsRequest, desktopStatsBatchLimit)
-		go runDesktopStatsBatches(w.requests, persistDesktopStatsBatch)
+		w.started.Lock()
+		w.isUp = true
+		w.started.Unlock()
+		go runDesktopStatsBatchesWithFlush(w.requests, persistDesktopStatsBatch, desktopAsyncFlushDelay)
 	})
 }
 
@@ -54,17 +63,75 @@ func (w *desktopStatsBatchWriter) recordAsync(sample desktopStatsSample) {
 	}
 }
 
-func runDesktopStatsBatches(requests <-chan desktopStatsRequest, persist func([]desktopStatsSample)) {
-	timer := time.NewTimer(desktopStatsBatchWindow)
-	if !timer.Stop() {
+func (w *desktopStatsBatchWriter) flush() {
+	w.started.Lock()
+	up := w.isUp
+	w.started.Unlock()
+	if !up {
+		return
+	}
+	done := make(chan struct{})
+	w.requests <- desktopStatsRequest{flushOnly: true, done: done}
+	<-done
+}
+
+func stopDesktopTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	if !t.Stop() {
 		select {
-		case <-timer.C:
+		case <-t.C:
 		default:
 		}
 	}
+}
+
+func runDesktopStatsBatches(requests <-chan desktopStatsRequest, persist func([]desktopStatsSample)) {
+	runDesktopStatsBatchesWithFlush(requests, persist, 0)
+}
+
+func runDesktopStatsBatchesWithFlush(
+	requests <-chan desktopStatsRequest,
+	persist func([]desktopStatsSample),
+	asyncFlushDelay time.Duration,
+) {
+	timer := time.NewTimer(desktopStatsBatchWindow)
+	stopDesktopTimer(timer)
 	defer timer.Stop()
 
-	for first := range requests {
+	var debounceTimer *time.Timer
+	var debounceC <-chan time.Time
+	var pending []desktopStatsSample
+
+	flushPending := func(extra []desktopStatsSample) {
+		if len(pending) == 0 && len(extra) == 0 {
+			return
+		}
+		combined := make([]desktopStatsSample, 0, len(pending)+len(extra))
+		combined = append(combined, pending...)
+		combined = append(combined, extra...)
+		pending = nil
+		persist(combined)
+	}
+
+	for {
+		var first desktopStatsRequest
+		var ok bool
+		select {
+		case first, ok = <-requests:
+			if !ok {
+				stopDesktopTimer(debounceTimer)
+				flushPending(nil)
+				return
+			}
+		case <-debounceC:
+			debounceTimer = nil
+			debounceC = nil
+			flushPending(nil)
+			continue
+		}
+
 		batch := []desktopStatsRequest{first}
 		timer.Reset(desktopStatsBatchWindow)
 	collect:
@@ -79,20 +146,34 @@ func runDesktopStatsBatches(requests <-chan desktopStatsRequest, persist func([]
 				break collect
 			}
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		samples := make([]desktopStatsSample, len(batch))
-		for i, request := range batch {
-			samples[i] = request.sample
-		}
-		persist(samples)
+		stopDesktopTimer(timer)
+
+		hasSync := false
+		samples := make([]desktopStatsSample, 0, len(batch))
 		for _, request := range batch {
 			if request.done != nil {
-				close(request.done)
+				hasSync = true
+			}
+			if !request.flushOnly {
+				samples = append(samples, request.sample)
+			}
+		}
+
+		if hasSync || asyncFlushDelay <= 0 {
+			stopDesktopTimer(debounceTimer)
+			debounceTimer = nil
+			debounceC = nil
+			flushPending(samples)
+			for _, request := range batch {
+				if request.done != nil {
+					close(request.done)
+				}
+			}
+		} else {
+			pending = append(pending, samples...)
+			if debounceTimer == nil && len(pending) > 0 {
+				debounceTimer = time.NewTimer(asyncFlushDelay)
+				debounceC = debounceTimer.C
 			}
 		}
 	}

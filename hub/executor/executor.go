@@ -708,6 +708,7 @@ func Shutdown() {
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()
+	adapter.FlushConnectivityStats()
 
 	log.Warnln("Mihomo is shutting down")
 }

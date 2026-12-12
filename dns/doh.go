@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -153,7 +155,7 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 	// is necessary to make HTTP client usable.  We need to make 2 attempts in
 	// the case when the connection was closed (due to inactivity for example)
 	// AND the server refuses to open a 0-RTT connection.
-	for i := 0; isCached && doh.shouldRetry(err) && i < 2; i++ {
+	for i := 0; ctx.Err() == nil && isCached && doh.shouldRetry(err) && i < 2; i++ {
 		client, err = doh.resetClient(ctx, client, err)
 		if err != nil {
 			return nil, fmt.Errorf("failed to reset http client: %w", err)
@@ -292,11 +294,35 @@ func (doh *dnsOverHTTPS) shouldRetry(err error) (ok bool) {
 		return true
 	}
 
-	if isQUICRetryError(err) {
+	if isQUICRetryError(err) || isClosedConnRetryError(err) {
 		return true
 	}
 
 	return false
+}
+
+func isClosedConnRetryError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "use of closed network connection") ||
+		strings.Contains(msg, "closed network connection") ||
+		strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "forcibly closed by the remote host") ||
+		strings.Contains(msg, "http2: client conn is closed") ||
+		strings.Contains(msg, "http2: client connection lost") ||
+		strings.Contains(msg, "goaway") ||
+		strings.Contains(msg, "unexpected eof")
 }
 
 // invalidateClient detaches failedClient (or any client when failedClient is nil)

@@ -123,7 +123,7 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 	// make DoQ usable.  We need to make 2 attempts in the case when the
 	// connection was closed (due to inactivity for example) AND the server
 	// refuses to open a 0-RTT connection.
-	for i := 0; hasConnection && doq.shouldRetry(err) && i < 2; i++ {
+	for i := 0; ctx.Err() == nil && hasConnection && doq.shouldRetry(err) && i < 2; i++ {
 		log.Debugln("因 %v 重新创建 QUIC 连接并重试", err)
 
 		// Close the active connection to make sure we'll try to re-connect.
@@ -226,7 +226,14 @@ func AddPrefix(b []byte) (m []byte) {
 // shouldRetry checks what error we received and decides whether it is required
 // to re-open the connection and retry sending the request.
 func (doq *dnsOverQUIC) shouldRetry(err error) (ok bool) {
-	return isQUICRetryError(err)
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return isQUICRetryError(err) || isClosedConnRetryError(err)
 }
 
 // getConnection opens or returns an existing *quic.Conn without holding connMu

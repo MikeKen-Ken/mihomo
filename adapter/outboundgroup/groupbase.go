@@ -34,9 +34,6 @@ const (
 const (
 	maxConnectTimesTestCooldown   = 30 * time.Second
 	maxFailedTimesSuccessCooldown = 15 * time.Second
-	trafficFailureBurstThreshold  = 3
-	trafficFailureBurstWindow     = 60 * time.Second
-	trafficFailurePenaltyCooldown = 30 * time.Second
 )
 
 type connectTimesState struct {
@@ -68,10 +65,6 @@ type GroupBase struct {
 	lastFailedPrecheckOKProxy string
 	lastFailedPrecheckOKAt    time.Time
 	nowFn                     func() time.Time
-	trafficFailBurstProxy     string
-	trafficFailBurstCount     int
-	trafficFailBurstStart     time.Time
-	trafficFailLastPenalty    time.Time
 	failedTesting             atomic.Bool
 	connectStateOnce          sync.Once
 	connectState              *connectTimesState
@@ -444,13 +437,24 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 		log.Warnln("[App] %s check result\t%s\t%s\tfailed\t%v", trigger, gb.Name(), proxy.Name(), testErr)
 		log.Warnln("[App] %s retry\tgroup=%s\tproxy=%s\treason=initial check failed", trigger, gb.Name(), proxy.Name())
 
-		if gb.traffic.receivedSince(proxyName, started) {
+		vetoSince := started
+		confirmTimeoutMs := timeoutMs
+		if trigger == "max-connect-times" {
+			vetoSince = started.Add(-10 * time.Second)
+			if confirmTimeoutMs < 5000 {
+				confirmTimeoutMs = 5000
+			}
+		}
+		if gb.traffic.receivedSince(proxyName, vetoSince) {
 			networkrecovery.RecordEvent("traffic-veto", started)
 			gb.resetFailedTimes()
 			return
 		}
 		confirmationStatus, _ := utils.NewUnsignedRanges[uint16]("204")
-		retryDelay, retryErr := runURLTest(independentProbeURL(testURL), confirmationStatus)
+		retryCtx, retryCancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(confirmTimeoutMs))
+		retryCtx = C.WithHealthCheckSourceName(retryCtx, gb.Name())
+		retryDelay, retryErr := proxy.URLTest(C.WithConnectivityProbe(retryCtx), independentProbeURL(testURL), confirmationStatus)
+		retryCancel()
 		if retryErr == nil {
 			log.Warnln("[App] %s check result\t%s\t%s\tsuccess\t%d", trigger, gb.Name(), proxy.Name(), retryDelay)
 			if trigger == "max-failed-times" {
@@ -484,41 +488,6 @@ func recordConclusivePrecheck(trigger, proxyName string, delay uint16, timeoutMs
 		return
 	}
 	recordFailedTimesConnectivity(proxyName, int(delay), timeoutMs)
-}
-
-func (gb *GroupBase) recordTrafficFailureBurst(proxy C.Proxy, now time.Time) bool {
-	if proxy == nil {
-		return false
-	}
-	proxyName := proxy.Name()
-	if proxyName == "" {
-		return false
-	}
-	gb.failedTestMux.Lock()
-	defer gb.failedTestMux.Unlock()
-
-	if gb.trafficFailBurstProxy != proxyName || gb.trafficFailBurstStart.IsZero() || now.Sub(gb.trafficFailBurstStart) > trafficFailureBurstWindow {
-		if gb.trafficFailBurstProxy != proxyName {
-			gb.trafficFailLastPenalty = time.Time{}
-		}
-		gb.trafficFailBurstProxy = proxyName
-		gb.trafficFailBurstCount = 1
-		gb.trafficFailBurstStart = now
-		return false
-	}
-
-	gb.trafficFailBurstCount++
-	if gb.trafficFailBurstCount < trafficFailureBurstThreshold {
-		return false
-	}
-
-	gb.trafficFailBurstCount = 0
-	gb.trafficFailBurstStart = time.Time{}
-	if !gb.trafficFailLastPenalty.IsZero() && now.Sub(gb.trafficFailLastPenalty) < trafficFailurePenaltyCooldown {
-		return false
-	}
-	gb.trafficFailLastPenalty = now
-	return true
 }
 
 func (gb *GroupBase) now() time.Time {
@@ -641,9 +610,6 @@ func (gb *GroupBase) handleDialFailed(ctx context.Context, err error, proxy C.Pr
 	}
 	if gb.shouldSuppressDialFailureStats(ctx) {
 		return
-	}
-	if gb.recordTrafficFailureBurst(proxy, time.Now()) {
-		recordFailedTimesConnectivity(proxy.Name(), 0, 0)
 	}
 
 	shouldPreCheck := false
@@ -770,12 +736,13 @@ type postConnectFailureConn struct {
 	proxyName      string
 	callback       func(error)
 	once           sync.Once
+	disarmed       atomic.Bool
 	written        atomic.Bool
 	skipFirstWrite bool
 }
 
 func (c *postConnectFailureConn) notify(err error) {
-	if !isPostConnectFailure(err) {
+	if c.disarmed.Load() || !isPostConnectFailure(err) {
 		return
 	}
 	c.once.Do(func() {
@@ -785,8 +752,11 @@ func (c *postConnectFailureConn) notify(err error) {
 
 func (c *postConnectFailureConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	if n > 0 && c.gb != nil && c.proxyName != "" {
-		c.gb.traffic.record(c.proxyName)
+	if n > 0 {
+		c.disarmed.Store(true)
+		if c.gb != nil && c.proxyName != "" {
+			c.gb.traffic.record(c.proxyName)
+		}
 	}
 	c.notify(err)
 	return n, err
@@ -795,8 +765,11 @@ func (c *postConnectFailureConn) Read(b []byte) (int, error) {
 func (c *postConnectFailureConn) ReadBuffer(buffer *buf.Buffer) error {
 	before := buffer.Len()
 	err := c.Conn.ReadBuffer(buffer)
-	if buffer.Len() > before && c.gb != nil && c.proxyName != "" {
-		c.gb.traffic.record(c.proxyName)
+	if buffer.Len() > before {
+		c.disarmed.Store(true)
+		if c.gb != nil && c.proxyName != "" {
+			c.gb.traffic.record(c.proxyName)
+		}
 	}
 	c.notify(err)
 	return err

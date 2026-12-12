@@ -42,6 +42,20 @@ type tcpTracker struct {
 
 	leafDownCounter *atomic.Int64 `json:"-"`
 	pushToManager   bool          `json:"-"`
+	trackHealthy    bool          `json:"-"`
+}
+
+func chainAllowsTrafficHealthy(chain C.Chain) bool {
+	if len(chain) == 0 {
+		return false
+	}
+	for _, name := range chain {
+		switch name {
+		case "REJECT", "REJECT-DROP", "PASS":
+			return false
+		}
+	}
+	return true
 }
 
 func (tt *tcpTracker) ID() string {
@@ -64,6 +78,9 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 	if tt.leafDownCounter != nil && download > 0 {
 		tt.leafDownCounter.Add(download)
 	}
+	if tt.trackHealthy && download > 0 {
+		tt.manager.notifyTrafficHealthy()
+	}
 	tt.DownloadTotal.Add(download)
 	return n, err
 }
@@ -77,6 +94,9 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 	if tt.leafDownCounter != nil && download > 0 {
 		tt.leafDownCounter.Add(download)
 	}
+	if tt.trackHealthy && download > 0 {
+		tt.manager.notifyTrafficHealthy()
+	}
 	tt.DownloadTotal.Add(download)
 	return
 }
@@ -88,6 +108,9 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 		}
 		if tt.leafDownCounter != nil && download > 0 {
 			tt.leafDownCounter.Add(download)
+		}
+		if tt.trackHealthy && download > 0 {
+			tt.manager.notifyTrafficHealthy()
 		}
 		tt.DownloadTotal.Add(download)
 	}}
@@ -153,6 +176,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 		},
 		pushToManager: pushToManager && !excl,
+		trackHealthy:  chainAllowsTrafficHealthy(conn.Chains()),
 	}
 
 	if t.pushToManager {
@@ -181,6 +205,7 @@ type udpTracker struct {
 
 	leafDownCounter *atomic.Int64 `json:"-"`
 	pushToManager   bool          `json:"-"`
+	trackHealthy    bool          `json:"-"`
 }
 
 func (ut *udpTracker) ID() string {
@@ -203,6 +228,9 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 	if ut.leafDownCounter != nil && download > 0 {
 		ut.leafDownCounter.Add(download)
 	}
+	if ut.trackHealthy && download > 0 {
+		ut.manager.notifyTrafficHealthy()
+	}
 	ut.DownloadTotal.Add(download)
 	return n, addr, err
 }
@@ -215,6 +243,9 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 	}
 	if ut.leafDownCounter != nil && download > 0 {
 		ut.leafDownCounter.Add(download)
+	}
+	if ut.trackHealthy && download > 0 {
+		ut.manager.notifyTrafficHealthy()
 	}
 	ut.DownloadTotal.Add(download)
 	return
@@ -261,6 +292,7 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 		},
 		pushToManager: pushToManager && !excl,
+		trackHealthy:  chainAllowsTrafficHealthy(conn.Chains()),
 	}
 
 	if ut.pushToManager {

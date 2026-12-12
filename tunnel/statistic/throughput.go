@@ -17,7 +17,25 @@ const (
 var (
 	throughputObserverMu sync.RWMutex
 	throughputObserverFn func(proxyName string, kbps int64)
+
+	trafficHealthyObserverMu sync.RWMutex
+	trafficHealthyObserverFn func()
 )
+
+// SetTrafficHealthyObserver registers a non-blocking callback invoked when any
+// non-REJECT connection (including DIRECT and Selector) receives downstream bytes.
+func SetTrafficHealthyObserver(fn func()) {
+	trafficHealthyObserverMu.Lock()
+	trafficHealthyObserverFn = fn
+	trafficHealthyObserverMu.Unlock()
+}
+
+func getTrafficHealthyObserver() func() {
+	trafficHealthyObserverMu.RLock()
+	fn := trafficHealthyObserverFn
+	trafficHealthyObserverMu.RUnlock()
+	return fn
+}
 
 // SetThroughputObserver registers a non-blocking callback invoked when a proxy
 // sustains a real download burst without sending extra probe traffic.

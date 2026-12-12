@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
@@ -470,4 +471,48 @@ func TestTCPSniffUsesMatchedSnifferOverrideDest(t *testing.T) {
 	assert.True(t, meta.DstIP.IsValid())
 	_, skipped := d.skipList.Get(meta.AddrPort())
 	assert.False(t, skipped)
+}
+
+func TestTCPSniffTimeoutDoesNotCloseConnOrDoubleCountSkipList(t *testing.T) {
+	ports80, err := utils.NewUnsignedRangesFromList[uint16]([]string{"80"})
+	assert.NoError(t, err)
+
+	d, err := NewDispatcher(&Config{
+		Enable:      true,
+		ParsePureIp: true,
+		Sniffers: map[snifferTypes.Type]SnifferConfig{
+			snifferTypes.HTTP: {Ports: ports80, OverrideDest: true},
+		},
+	})
+	assert.NoError(t, err)
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	meta := &constant.Metadata{
+		NetWork: constant.TCP,
+		DstIP:   netip.MustParseAddr("1.2.3.4"),
+		DstPort: 80,
+	}
+
+	// Client sends nothing for >1s, simulating server-first protocol.
+	bc := N.NewBufferedConn(serverConn)
+	ok := d.TCPSniff(bc, meta)
+	assert.False(t, ok)
+
+	// skipList must increment by exactly 1 (not 2).
+	count, exists := d.skipList.Get(meta.AddrPort())
+	assert.True(t, exists)
+	assert.Equal(t, uint8(1), count)
+
+	// Underlying BufferedConn MUST remain open and usable for subsequent writes/reads.
+	go func() {
+		_, _ = clientConn.Write([]byte("HELLO"))
+	}()
+	buf := make([]byte, 5)
+	_ = bc.SetReadDeadline(time.Now().Add(time.Second))
+	n, readErr := bc.Read(buf)
+	assert.NoError(t, readErr)
+	assert.Equal(t, "HELLO", string(buf[:n]))
 }

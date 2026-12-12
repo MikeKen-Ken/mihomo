@@ -2,7 +2,11 @@ package dns
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -48,4 +52,34 @@ func TestDoHTransportDoesNotRetainSelfReference(t *testing.T) {
 
 	runtime.KeepAlive(rt)
 	t.Fatal("dnsOverHTTPS was pinned by Transport.DialContext closure")
+}
+
+func TestDoHAndDoQShouldRetryClosedPooledErrors(t *testing.T) {
+	doh := &dnsOverHTTPS{}
+	doq := &dnsOverQUIC{}
+
+	for _, err := range []error{
+		io.EOF,
+		io.ErrUnexpectedEOF,
+		net.ErrClosed,
+		syscall.ECONNRESET,
+		errors.New("http2: client conn is closed"),
+		errors.New("read tcp: connection reset by peer"),
+	} {
+		if !doh.shouldRetry(err) {
+			t.Fatalf("DoH shouldRetry(%v) = false, want true", err)
+		}
+		if !doq.shouldRetry(err) {
+			t.Fatalf("DoQ shouldRetry(%v) = false, want true", err)
+		}
+	}
+
+	for _, err := range []error{context.Canceled, errors.New("dns rcode format error")} {
+		if doh.shouldRetry(err) {
+			t.Fatalf("DoH shouldRetry(%v) = true, want false", err)
+		}
+		if doq.shouldRetry(err) {
+			t.Fatalf("DoQ shouldRetry(%v) = true, want false", err)
+		}
+	}
 }

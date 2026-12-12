@@ -2,9 +2,13 @@ package statistic
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/metacubex/mihomo/common/atomic"
+	mAtomic "github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/buf"
+	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -25,12 +29,12 @@ func TestPassiveThroughputIgnoresSmallBurstsAndDirectChains(t *testing.T) {
 	t.Cleanup(func() { SetThroughputObserver(nil) })
 
 	m := &Manager{
-		uploadTemp:    atomic.NewInt64(0),
-		downloadTemp:  atomic.NewInt64(0),
-		uploadBlip:    atomic.NewInt64(0),
-		downloadBlip:  atomic.NewInt64(0),
-		uploadTotal:   atomic.NewInt64(0),
-		downloadTotal: atomic.NewInt64(0),
+		uploadTemp:    mAtomic.NewInt64(0),
+		downloadTemp:  mAtomic.NewInt64(0),
+		uploadBlip:    mAtomic.NewInt64(0),
+		downloadBlip:  mAtomic.NewInt64(0),
+		uploadTotal:   mAtomic.NewInt64(0),
+		downloadTotal: mAtomic.NewInt64(0),
 	}
 
 	if c := m.leafCounterFor(C.Chain{"DIRECT"}); c != nil {
@@ -82,12 +86,12 @@ func TestPassiveThroughputEmitsSustainedBurstAndCheckpoint(t *testing.T) {
 	t.Cleanup(func() { SetThroughputObserver(nil) })
 
 	m := &Manager{
-		uploadTemp:    atomic.NewInt64(0),
-		downloadTemp:  atomic.NewInt64(0),
-		uploadBlip:    atomic.NewInt64(0),
-		downloadBlip:  atomic.NewInt64(0),
-		uploadTotal:   atomic.NewInt64(0),
-		downloadTotal: atomic.NewInt64(0),
+		uploadTemp:    mAtomic.NewInt64(0),
+		downloadTemp:  mAtomic.NewInt64(0),
+		uploadBlip:    mAtomic.NewInt64(0),
+		downloadBlip:  mAtomic.NewInt64(0),
+		uploadTotal:   mAtomic.NewInt64(0),
+		downloadTotal: mAtomic.NewInt64(0),
 	}
 	c := m.leafCounterFor(C.Chain{"jp-fast", "Auto"})
 	bursts := make(map[string]*leafBurstState)
@@ -115,5 +119,66 @@ func TestPassiveThroughputEmitsSustainedBurstAndCheckpoint(t *testing.T) {
 	}
 	if events[1].name != "jp-fast" || events[1].kbps != 4096 {
 		t.Fatalf("event[1]=%+v, want jp-fast 4096 KB/s", events[1])
+	}
+}
+
+type stubTrackConn struct {
+	N.ExtendedConn
+	chain C.Chain
+	data  []byte
+}
+
+func (s *stubTrackConn) Read(b []byte) (int, error) {
+	n := copy(b, s.data)
+	return n, nil
+}
+func (s *stubTrackConn) ReadBuffer(buffer *buf.Buffer) error {
+	_, err := buffer.Write(s.data)
+	return err
+}
+func (s *stubTrackConn) Write(b []byte) (int, error)          { return len(b), nil }
+func (s *stubTrackConn) Close() error                         { return nil }
+func (s *stubTrackConn) Chains() C.Chain                      { return s.chain }
+func (s *stubTrackConn) AppendToChains(C.ProxyAdapter)        {}
+func (s *stubTrackConn) ProviderChains() C.Chain              { return nil }
+func (s *stubTrackConn) RemoteDestination() string            { return "" }
+
+func TestTrafficHealthyObserverCoversDirectAndSelectorButNotReject(t *testing.T) {
+	var hits atomic.Int32
+	SetTrafficHealthyObserver(func() {
+		hits.Add(1)
+	})
+	t.Cleanup(func() { SetTrafficHealthyObserver(nil) })
+
+	m := &Manager{
+		uploadTemp:     mAtomic.NewInt64(0),
+		downloadTemp:   mAtomic.NewInt64(0),
+		uploadBlip:     mAtomic.NewInt64(0),
+		downloadBlip:   mAtomic.NewInt64(0),
+		uploadTotal:    mAtomic.NewInt64(0),
+		downloadTotal:  mAtomic.NewInt64(0),
+		coarseUnixNano: mAtomic.NewInt64(time.Now().UnixNano()),
+	}
+
+	// REJECT chain must not trigger healthy observer.
+	rejectTracker := NewTCPTracker(&stubTrackConn{chain: C.Chain{"REJECT"}, data: []byte("x")}, m, &C.Metadata{}, nil, 0, 0, false)
+	_, _ = rejectTracker.Read(make([]byte, 8))
+	if hits.Load() != 0 {
+		t.Fatalf("REJECT read triggered TrafficHealthyObserver %d times, want 0", hits.Load())
+	}
+
+	// DIRECT chain MUST trigger healthy observer.
+	directTracker := NewTCPTracker(&stubTrackConn{chain: C.Chain{"DIRECT"}, data: []byte("ok")}, m, &C.Metadata{}, nil, 0, 0, true)
+	_, _ = directTracker.Read(make([]byte, 8))
+	if hits.Load() != 1 {
+		t.Fatalf("DIRECT read hits = %d, want 1", hits.Load())
+	}
+
+	// Advance coarse clock >= 1s; Selector chain MUST trigger healthy observer.
+	m.coarseUnixNano.Add(int64(2 * time.Second))
+	selectorTracker := NewTCPTracker(&stubTrackConn{chain: C.Chain{"leaf", "Selector"}, data: []byte("ok")}, m, &C.Metadata{}, nil, 0, 0, true)
+	_, _ = selectorTracker.Read(make([]byte, 8))
+	if hits.Load() != 2 {
+		t.Fatalf("Selector read hits = %d, want 2", hits.Load())
 	}
 }

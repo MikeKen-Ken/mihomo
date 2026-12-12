@@ -15,5 +15,5 @@ func NotifyProxyGroupRefresh(groupName string) {
 }
 
 var recordFailedTimesConnectivity = func(proxyName string, delay int, timeoutMs int) {
-	adapter.RecordConnectivitySample(proxyName, delay, timeoutMs)
+	adapter.RecordConnectivitySampleAsync(proxyName, delay, timeoutMs)
 }

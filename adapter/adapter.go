@@ -342,6 +342,17 @@ func RecordConnectivitySample(proxyName string, delay int, timeoutMs int) {
 	recordProxyConnectivityTest(proxyName, delay, timeoutMs)
 }
 
+// RecordConnectivitySampleAsync enqueues a connectivity observation without
+// blocking the caller on disk fsync or cross-process file locks.
+func RecordConnectivitySampleAsync(proxyName string, delay int, timeoutMs int) {
+	recordProxyConnectivityTestAsync(proxyName, delay, timeoutMs)
+}
+
+// FlushConnectivityStats flushes any debounced connectivity statistics on graceful shutdown.
+func FlushConnectivityStats() {
+	flushProxyConnectivityStats()
+}
+
 func urlToMetadata(rawURL string) (addr C.Metadata, err error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {

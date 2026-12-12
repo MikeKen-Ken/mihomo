@@ -220,8 +220,14 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	retryNum := 0
 	retryMax := 3
 	fn := func() (result *D.Msg, err error) {
-		// Count the shared upstream exchange once, never its canceled waiters.
-		defer func() { dnsHealth.recordExchange(q.Name, err == nil) }()
+		attempt := retryNum
+		// Count only the first failed attempt per exchange, never background retries,
+		// so one failed query cannot double-count toward DNS outage escalation.
+		defer func() {
+			if err == nil || attempt == 0 {
+				dnsHealth.recordExchange(q.Name, err == nil)
+			}
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()
 		cache := false
