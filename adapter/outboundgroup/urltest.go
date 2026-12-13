@@ -259,7 +259,11 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			u.fastNode = nil
 		}
 
-		if recovered := u.recoveryHold.current(proxies, u.testUrl, u.TestTimeout); recovered != nil {
+		timeoutMs := u.TestTimeout
+		if timeoutMs <= 0 {
+			timeoutMs = 5000
+		}
+		if recovered := u.recoveryHold.current(proxies, u.testUrl, timeoutMs); recovered != nil {
 			u.fastNode = recovered
 			u.fastNodeMux.Unlock()
 			return recovered, nil

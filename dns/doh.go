@@ -677,10 +677,10 @@ func dialDoHQuic(ctx context.Context, dialer *dnsDialer, urlHost string, addr st
 	transport.SetSingleUse(true)   // auto close transport
 	tlsCfg = tlsCfg.Clone()
 	if host, _, err := net.SplitHostPort(urlHost); err == nil {
-		tlsCfg.ServerName = host
+		tlsCfg.ServerName = strings.Trim(host, "[]")
 	} else {
-		// It's ok if net.SplitHostPort returns an error - it could be a hostname/IP address without a port.
-		tlsCfg.ServerName = urlHost
+		// Strip optional IPv6 brackets when urlHost has no port (e.g. "[2606:4700:4700::1111]").
+		tlsCfg.ServerName = strings.Trim(urlHost, "[]")
 	}
 	quicConn, err := transport.DialEarly(ctx, &udpAddr, tlsCfg, cfg)
 	if err != nil {
@@ -854,7 +854,16 @@ func (doh *dnsOverHTTPS) tlsDial(ctx context.Context, network string, config *tl
 
 	// We want the timeout to cover the whole process: TCP connection and
 	// TLS handshake dialTimeout will be used as connection deadLine.
-	conn := tls.Client(rawConn, config)
+	effectiveCfg := config
+	if effectiveCfg == nil {
+		effectiveCfg = &tls.Config{}
+	}
+	if effectiveCfg.ServerName == "" && !effectiveCfg.InsecureSkipVerify {
+		cloned := effectiveCfg.Clone()
+		cloned.ServerName = doh.url.Hostname()
+		effectiveCfg = cloned
+	}
+	conn := tls.Client(rawConn, effectiveCfg)
 
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()

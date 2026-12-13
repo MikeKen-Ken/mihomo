@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -323,6 +324,34 @@ func (cp *compatibleProvider) Update() error {
 
 func (cp *compatibleProvider) VehicleType() P.VehicleType {
 	return P.Compatible
+}
+
+func (cp *compatibleProvider) ReorderProxies(indexByName map[string]int) {
+	if len(indexByName) == 0 {
+		return
+	}
+	cp.mutex.Lock()
+	defer cp.mutex.Unlock()
+	if len(cp.proxies) <= 1 {
+		return
+	}
+	reordered := make([]C.Proxy, len(cp.proxies))
+	copy(reordered, cp.proxies)
+	sort.SliceStable(reordered, func(i, j int) bool {
+		ia, aok := indexByName[reordered[i].Name()]
+		ib, bok := indexByName[reordered[j].Name()]
+		if aok && bok {
+			return ia < ib
+		}
+		if aok != bok {
+			return aok
+		}
+		return false
+	})
+	cp.proxies = reordered
+	if cp.healthCheck != nil {
+		cp.healthCheck.setProxies(reordered)
+	}
 }
 
 func NewCompatibleProvider(name string, proxies []C.Proxy, hc *HealthCheck) (*CompatibleProvider, error) {

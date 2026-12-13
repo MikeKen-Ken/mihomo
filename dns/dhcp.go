@@ -36,8 +36,12 @@ var _ dnsClient = (*dhcpClient)(nil)
 
 // Address implements dnsClient
 func (d *dhcpClient) Address() string {
-	addrs := make([]string, 0)
-	for _, c := range d.clients {
+	d.lock.Lock()
+	clients := append([]dnsClient(nil), d.clients...)
+	d.lock.Unlock()
+
+	addrs := make([]string, 0, len(clients))
+	for _, c := range clients {
 		addrs = append(addrs, c.Address())
 	}
 	return strings.Join(addrs, ",")
@@ -54,7 +58,11 @@ func (d *dhcpClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg,
 }
 
 func (d *dhcpClient) ResetConnection() {
-	for _, client := range d.clients {
+	d.lock.Lock()
+	clients := append([]dnsClient(nil), d.clients...)
+	d.lock.Unlock()
+
+	for _, client := range clients {
 		client.ResetConnection()
 	}
 }

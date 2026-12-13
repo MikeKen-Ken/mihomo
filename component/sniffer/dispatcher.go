@@ -135,7 +135,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 		forceSniffer := sd.forceSniff(metadata)
 
 		dst := metadata.AddrPort()
-		useSkipList := !forceSniffer && dst.Addr().IsValid()
+		useSkipList := !forceSniffer && dst.Addr().IsValid() && !resolver.IsFakeIP(dst.Addr())
 		if useSkipList {
 			if count, ok := sd.skipList.Get(dst); ok && count > 5 {
 				log.Debugln("[嗅探] 因多次失败跳过嗅探[%s]", dst)

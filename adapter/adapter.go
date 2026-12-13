@@ -44,10 +44,62 @@ func (p *Proxy) Adapter() C.ProxyAdapter {
 	return p.ProxyAdapter
 }
 
+func isPolicyGroupAdapter(a C.ProxyAdapter) bool {
+	if a == nil {
+		return false
+	}
+	switch a.Type() {
+	case C.Selector, C.URLTest, C.Fallback, C.LoadBalance, C.Relay:
+		return true
+	default:
+		return false
+	}
+}
+
+func isDeterministicUnwrapGroupAdapter(a C.ProxyAdapter) bool {
+	if a == nil {
+		return false
+	}
+	switch a.Type() {
+	case C.Selector, C.URLTest, C.Fallback:
+		return true
+	default:
+		return false
+	}
+}
+
+func unwrapCurrentLeafProxy(a C.ProxyAdapter) C.Proxy {
+	if !isDeterministicUnwrapGroupAdapter(a) {
+		return nil
+	}
+	cur := a.Unwrap(nil, false)
+	for depth := 0; depth < 8 && cur != nil; depth++ {
+		nextAdapter := cur.Adapter()
+		if !isPolicyGroupAdapter(nextAdapter) {
+			return cur
+		}
+		if !isDeterministicUnwrapGroupAdapter(nextAdapter) {
+			return nil
+		}
+		next := nextAdapter.Unwrap(nil, false)
+		if next == nil || next == cur {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
 // AliveForTestUrl implements C.Proxy
 func (p *Proxy) AliveForTestUrl(url string) bool {
 	if state, ok := p.extra.Load(url); ok {
 		return state.alive.Load()
+	}
+	if leaf := unwrapCurrentLeafProxy(p.ProxyAdapter); leaf != nil && leaf != p {
+		if leaf.Type() == C.Direct {
+			return true
+		}
+		return leaf.AliveForTestUrl(url)
 	}
 
 	return p.alive.Load()
@@ -139,18 +191,33 @@ func (p *Proxy) RememberPassedDelay(url string, delay uint16) {
 func (p *Proxy) LastDelayForTestUrl(url string) (delay uint16) {
 	var maxDelay uint16 = 0xffff
 
-	alive := false
-	var history C.DelayHistory
-
 	if state, ok := p.extra.Load(url); ok {
-		alive = state.alive.Load()
-		history = state.history.Last()
+		alive := state.alive.Load()
+		history := state.history.Last()
+		if !alive || history.Delay == 0 {
+			return maxDelay
+		}
+		return history.Delay
 	}
 
-	if !alive || history.Delay == 0 {
-		return maxDelay
+	if leaf := unwrapCurrentLeafProxy(p.ProxyAdapter); leaf != nil && leaf != p {
+		if d := leaf.LastDelayForTestUrl(url); d > 0 && d < maxDelay {
+			return d
+		}
+		if leaf.Type() == C.Direct {
+			return 1
+		}
+		// Only fall back to cross-URL history if the leaf has NOT explicitly failed `url`.
+		if leaf.AliveForTestUrl(url) {
+			if hist := leaf.DelayHistory(); len(hist) > 0 {
+				if last := hist[len(hist)-1].Delay; last > 0 && last < maxDelay {
+					return last
+				}
+			}
+		}
 	}
-	return history.Delay
+
+	return maxDelay
 }
 
 // MarshalJSON implements C.ProxyAdapter
@@ -256,7 +323,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		if !alive || !satisfied {
 			delayVal = 0
 		}
-		recordProxyConnectivityTest(p.Name(), delayVal, timeoutMs)
+		if !isPolicyGroupAdapter(p.ProxyAdapter) {
+			recordProxyConnectivityTest(p.Name(), delayVal, timeoutMs)
+		}
 	}()
 
 	addr, err := urlToMetadata(url)

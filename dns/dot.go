@@ -6,6 +6,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/deque"
@@ -83,10 +84,22 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 				UDPSize: dClient.UDPSize,
 			}
 
+			var canceledByCtx atomic.Bool
+			stopCancel := context.AfterFunc(ctx, func() {
+				canceledByCtx.Store(true)
+				_ = conn.SetDeadline(time.Now())
+			})
 			msg, _, err = dClient.ExchangeWithConn(m, dConn)
-			if err != nil {
+			stopCancel()
+			if err != nil || canceledByCtx.Load() {
 				_ = conn.Close()
 				conn = nil
+				if canceledByCtx.Load() {
+					if err == nil {
+						err = ctx.Err()
+					}
+					return
+				}
 				if isOldConn { // retry
 					continue
 				}

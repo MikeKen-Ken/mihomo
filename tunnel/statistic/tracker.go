@@ -86,9 +86,16 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 }
 
 func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
+	before := 0
+	if buffer != nil {
+		before = buffer.Len()
+	}
 	err = tt.Conn.ReadBuffer(buffer)
-	download := int64(buffer.Len())
-	if tt.pushToManager {
+	var download int64
+	if buffer != nil && buffer.Len() > before {
+		download = int64(buffer.Len() - before)
+	}
+	if tt.pushToManager && download > 0 {
 		tt.manager.PushDownloaded(download)
 	}
 	if tt.leafDownCounter != nil && download > 0 {
@@ -97,7 +104,9 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 	if tt.trackHealthy && download > 0 {
 		tt.manager.notifyTrafficHealthy()
 	}
-	tt.DownloadTotal.Add(download)
+	if download > 0 {
+		tt.DownloadTotal.Add(download)
+	}
 	return
 }
 
@@ -127,12 +136,17 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
 }
 
 func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
-	upload := int64(buffer.Len())
-	err = tt.Conn.WriteBuffer(buffer)
-	if tt.pushToManager {
-		tt.manager.PushUploaded(upload)
+	var upload int64
+	if buffer != nil {
+		upload = int64(buffer.Len())
 	}
-	tt.UploadTotal.Add(upload)
+	err = tt.Conn.WriteBuffer(buffer)
+	if err == nil && upload > 0 {
+		if tt.pushToManager {
+			tt.manager.PushUploaded(upload)
+		}
+		tt.UploadTotal.Add(upload)
+	}
 	return
 }
 

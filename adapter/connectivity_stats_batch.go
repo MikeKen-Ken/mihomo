@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	desktopStatsBatchLimit  = 64
-	desktopStatsBatchWindow = 2 * time.Millisecond
-	desktopAsyncFlushDelay  = 15 * time.Second
+	desktopStatsBatchLimit     = 64
+	desktopStatsMaxPendingCap  = 256
+	desktopStatsBatchWindow    = 2 * time.Millisecond
+	desktopAsyncFlushDelay     = 15 * time.Second
 )
 
 type desktopStatsSample struct {
@@ -19,6 +20,7 @@ type desktopStatsSample struct {
 	success        bool
 	throughputKbps int64
 	at             time.Time
+	asyncBuffered  bool
 }
 
 type desktopStatsRequest struct {
@@ -170,8 +172,16 @@ func runDesktopStatsBatchesWithFlush(
 				}
 			}
 		} else {
+			for i := range samples {
+				samples[i].asyncBuffered = true
+			}
 			pending = append(pending, samples...)
-			if debounceTimer == nil && len(pending) > 0 {
+			if len(pending) >= desktopStatsMaxPendingCap {
+				stopDesktopTimer(debounceTimer)
+				debounceTimer = nil
+				debounceC = nil
+				flushPending(nil)
+			} else if debounceTimer == nil && len(pending) > 0 {
 				debounceTimer = time.NewTimer(asyncFlushDelay)
 				debounceC = debounceTimer.C
 			}

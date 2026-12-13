@@ -18,6 +18,10 @@ func lessByNameOrder(a, b string, indexByName map[string]int) bool {
 	return false
 }
 
+type compatibleOrderSyncer interface {
+	ReorderProxies(indexByName map[string]int)
+}
+
 // ReorderCachedProxies puts the GetProxies cache into orderedNames order.
 // Names missing from the list keep their relative order at the end.
 // The cache slice is replaced so in-flight iterators keep the previous order.
@@ -28,8 +32,8 @@ func (gb *GroupBase) ReorderCachedProxies(orderedNames []string) {
 	_ = gb.GetProxies(false)
 
 	gb.getProxiesMutex.Lock()
-	defer gb.getProxiesMutex.Unlock()
 	if len(gb.providerProxies) <= 1 {
+		gb.getProxiesMutex.Unlock()
 		return
 	}
 
@@ -52,6 +56,14 @@ func (gb *GroupBase) ReorderCachedProxies(orderedNames []string) {
 		versions: versionsCopy,
 		proxies:  reordered,
 	})
+	providers := gb.providers
+	gb.getProxiesMutex.Unlock()
+
+	for _, pd := range providers {
+		if syncer, ok := pd.(compatibleOrderSyncer); ok {
+			syncer.ReorderProxies(indexByName)
+		}
+	}
 }
 
 // Caller holds getProxiesMutex. Retain the runtime order across provider updates.

@@ -55,6 +55,7 @@ var (
 		"CU": true,
 		"VE": true,
 		"AF": true,
+		"MM": true,
 	}
 
 	iso3ToIso2 = map[string]string{
@@ -138,7 +139,7 @@ var (
 		"LI": true, "LK": true, "LR": true, "LS": true, "LT": true,
 		"LU": true, "LV": true, "LY": true, "MA": true, "MC": true,
 		"MD": true, "ME": true, "MF": true, "MG": true, "MH": true,
-		"MK": true, "ML": true, "MM": true, "MN": true, "MP": true,
+		"MK": true, "ML": true, "MN": true, "MP": true,
 		"MQ": true, "MR": true, "MS": true, "MT": true, "MU": true,
 		"MV": true, "MW": true, "MX": true, "MY": true, "MZ": true,
 		"NA": true, "NC": true, "NE": true, "NF": true, "NG": true,

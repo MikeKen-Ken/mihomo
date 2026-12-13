@@ -184,7 +184,7 @@ func (f *Fallback) usesProxyForRecovery(proxyName string) (bool, manualSelection
 		timeoutMs = 5000
 	}
 	for _, p := range proxies {
-		if p.Name() == proxyName || (p.AliveForTestUrl(f.testUrl) && int(p.LastDelayForTestUrl(f.testUrl)) <= timeoutMs) {
+		if p.Name() == proxyName || isHealthyWithinGroupTimeout(p, f.testUrl, timeoutMs) {
 			return p.Name() == proxyName, selection
 		}
 	}
@@ -195,8 +195,12 @@ func (f *Fallback) firstRuntimeOrderedHealthyOrTarget(proxies []C.Proxy, testURL
 	if !f.hasRuntimeOrder.Load() {
 		return nil, false
 	}
+	timeoutMs := f.TestTimeout
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
 	for _, p := range proxies {
-		if p.Name() == targetName || p.AliveForTestUrl(testURL) {
+		if p.Name() == targetName || isHealthyWithinGroupTimeout(p, testURL, timeoutMs) {
 			return p, true
 		}
 	}
@@ -347,7 +351,7 @@ func (f *Fallback) findAliveProxyWithSelection(touch bool) (C.Proxy, manualSelec
 	// 自动模式：返回第一个可用的节点
 	for _, proxy := range proxies {
 		// Only use proxy if alive and delay is within group timeout
-		if proxy.AliveForTestUrl(f.testUrl) && int(proxy.LastDelayForTestUrl(f.testUrl)) <= timeoutMs {
+		if isHealthyWithinGroupTimeout(proxy, f.testUrl, timeoutMs) {
 			f.stable.remember(proxy.Name())
 			return proxy, selection
 		}

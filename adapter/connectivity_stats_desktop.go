@@ -64,10 +64,39 @@ type desktopStatsFileV2 struct {
 	Sync json.RawMessage              `json:"_sync,omitempty"`
 }
 
+type desktopResetGen struct {
+	Counter  int64  `json:"counter"`
+	DeviceID string `json:"deviceId"`
+}
+
+type desktopSyncWatermarksView struct {
+	ResetWatermarks map[string]desktopResetGen `json:"resetWatermarks"`
+	ClearAll        desktopResetGen            `json:"clearAll"`
+}
+
+func compareDesktopResetGen(a, b desktopResetGen) int {
+	if a.Counter != b.Counter {
+		if a.Counter > b.Counter {
+			return 1
+		}
+		return -1
+	}
+	if a.DeviceID != b.DeviceID {
+		if a.DeviceID > b.DeviceID {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
 var (
-	desktopStatsMu    sync.Mutex
-	desktopStatsCache map[string]desktopProxyEntry
-	desktopStatsSync  json.RawMessage
+	desktopStatsMu          sync.Mutex
+	desktopStatsCache       map[string]desktopProxyEntry
+	desktopStatsSync        json.RawMessage
+	desktopObservedPath     string
+	desktopObservedClearAll desktopResetGen
+	desktopObservedResets   map[string]desktopResetGen
 )
 
 func desktopStatsPath() string {
@@ -368,6 +397,11 @@ func persistDesktopStatsBatch(samples []desktopStatsSample) {
 	desktopStatsMu.Lock()
 	defer desktopStatsMu.Unlock()
 	if !withConnectivityStatsDiskLock(func() {
+		statsPath := desktopStatsPath()
+		var diskModTime time.Time
+		if info, statErr := os.Stat(statsPath); statErr == nil {
+			diskModTime = info.ModTime()
+		}
 		file, ok := desktopLoadStatsFromDiskChecked()
 		if !ok {
 			log.Warnln("[connectivity-stats] skipped %d sample(s) to preserve unreadable stats file", len(samples))
@@ -375,6 +409,34 @@ func persistDesktopStatsBatch(samples []desktopStatsSample) {
 		}
 		desktopStatsCache = file.Data
 		desktopStatsSync = file.Sync
+
+		if desktopObservedPath != statsPath {
+			desktopObservedPath = statsPath
+			desktopObservedClearAll = desktopResetGen{}
+			desktopObservedResets = nil
+		}
+		var view desktopSyncWatermarksView
+		if len(file.Sync) > 0 {
+			_ = json.Unmarshal(file.Sync, &view)
+		}
+		clearAllAdvanced := compareDesktopResetGen(view.ClearAll, desktopObservedClearAll) > 0
+		advancedNodes := make(map[string]struct{})
+		for nodeName, gen := range view.ResetWatermarks {
+			if prev, exists := desktopObservedResets[nodeName]; !exists || compareDesktopResetGen(gen, prev) > 0 {
+				advancedNodes[nodeName] = struct{}{}
+			}
+		}
+		desktopObservedClearAll = view.ClearAll
+		if len(view.ResetWatermarks) > 0 {
+			nextResets := make(map[string]desktopResetGen, len(view.ResetWatermarks))
+			for k, v := range view.ResetWatermarks {
+				nextResets[k] = v
+			}
+			desktopObservedResets = nextResets
+		} else {
+			desktopObservedResets = nil
+		}
+
 		if len(samples) == 0 {
 			return
 		}
@@ -382,8 +444,24 @@ func persistDesktopStatsBatch(samples []desktopStatsSample) {
 		// Sanitize loaded state before applying new samples so stale cf/timestamps
 		// cannot leak into new consecutive-failure increments.
 		desktopPruneExpiredEntries(now)
+		appliedAny := false
 		for _, sample := range samples {
+			// Guard against cross-process wipe resurrection: if the UI process
+			// advanced clearAll or a per-node resetWatermark on disk after this
+			// 15s-buffered async sample was recorded, drop the pre-wipe sample.
+			if sample.asyncBuffered && !diskModTime.IsZero() && sample.at.Before(diskModTime) {
+				if clearAllAdvanced {
+					continue
+				}
+				if _, nodeReset := advancedNodes[sample.name]; nodeReset {
+					continue
+				}
+			}
 			applyDesktopStatsSample(sample)
+			appliedAny = true
+		}
+		if !appliedAny {
+			return
 		}
 		desktopPruneExpiredEntries(now)
 		desktopPersistStats()
