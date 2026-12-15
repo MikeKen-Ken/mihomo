@@ -1,12 +1,15 @@
 package sniffer
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sort"
 	"time"
 
+	E "github.com/metacubex/sing/common/exceptions"
 	"github.com/metacubex/sing/common/metadata"
 
 	"github.com/metacubex/mihomo/common/lru"
@@ -145,7 +148,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 
 		host, overrideDest, err := sd.sniffDomain(conn, metadata)
 		if err != nil {
-			if useSkipList {
+			if useSkipList && shouldCacheSniffFailure(conn, err) {
 				sd.cacheSniffFailed(metadata)
 			}
 			log.Debugln("[嗅探] 全部嗅探失败，从 [%s:%d] 到 [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
@@ -255,6 +258,18 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 	}
 
 	return "", false, ErrorSniffFailed
+}
+
+// shouldCacheSniffFailure reports whether a sniffing failure provides evidence
+// that the destination is unsniffable (such as a server-first timeout or an
+// unrecognized payload). Connections that close or are canceled before sending
+// any bytes (e.g., speculative pre-connects) carry no protocol evidence and
+// must not poison skipList for a shared destination IP:port.
+func shouldCacheSniffFailure(conn *N.BufferedConn, err error) bool {
+	if conn.Buffered() == 0 && (E.IsClosed(err) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.Canceled)) {
+		return false
+	}
+	return true
 }
 
 func (sd *Dispatcher) cacheSniffFailed(metadata *C.Metadata) {

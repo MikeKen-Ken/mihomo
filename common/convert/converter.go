@@ -95,7 +95,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				hysteria2["alpn"] = strings.Split(alpn, ",")
 			}
 			if auth := urlHysteria2.User.String(); auth != "" {
-				hysteria2["password"] = auth
+				// URI userinfo is percent-encoded; authentication expects the original bytes.
+				decoded, err := url.PathUnescape(auth)
+				if err != nil {
+					continue
+				}
+				hysteria2["password"] = decoded
 			}
 			hysteria2["fingerprint"] = query.Get("pinSHA256")
 			hysteria2["down"] = query.Get("down")
