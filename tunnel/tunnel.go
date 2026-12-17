@@ -28,6 +28,7 @@ import (
 	P "github.com/metacubex/mihomo/constant/provider"
 	icontext "github.com/metacubex/mihomo/context"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/rules/compiler"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
@@ -38,7 +39,9 @@ const (
 
 type rulesSnapshot struct {
 	rules         []C.Rule
+	rulesPlan     *compiler.Plan
 	subRules      map[string][]C.Rule
+	subRulesPlans map[string]*compiler.Plan
 	ruleProviders map[string]P.RuleProvider
 }
 
@@ -88,9 +91,15 @@ var (
 
 	snifferDispatcher *sniffer.Dispatcher
 	sniffingEnable    = false
+	snifferSnap       syncatomic.Pointer[snifferSnapshot]
 
 	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
 )
+
+type snifferSnapshot struct {
+	dispatcher *sniffer.Dispatcher
+	enabled    bool
+}
 
 const lanDeviceLimitCacheTTL = time.Second
 
@@ -104,6 +113,7 @@ var _ proxydialer.Tunnel = Tunnel
 func init() {
 	proxiesSnap.Store(&proxiesSnapshot{proxies: proxies})
 	listenersSnap.Store(&listeners)
+	snifferSnap.Store(&snifferSnapshot{})
 }
 
 func (t tunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
@@ -190,15 +200,19 @@ func SetSniffing(b bool) {
 	configMux.Lock()
 	if snifferDispatcher.Enable() {
 		sniffingEnable = b
+		snifferSnap.Store(&snifferSnapshot{
+			dispatcher: snifferDispatcher,
+			enabled:    sniffingEnable,
+		})
 	}
 	configMux.Unlock()
 }
 
 func IsSniffing() bool {
-	configMux.RLock()
-	enabled := sniffingEnable
-	configMux.RUnlock()
-	return enabled
+	if snap := snifferSnap.Load(); snap != nil {
+		return snap.enabled
+	}
+	return false
 }
 
 // TCPIn return fan-in queue
@@ -251,13 +265,23 @@ func Listeners() map[string]C.InboundListener {
 
 // UpdateRules handle update rules
 func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[string]P.RuleProvider) {
+	rulesPlan := compiler.Compile(newRules)
+	var subPlans map[string]*compiler.Plan
+	if len(newSubRule) > 0 {
+		subPlans = make(map[string]*compiler.Plan, len(newSubRule))
+		for k, v := range newSubRule {
+			subPlans[k] = compiler.Compile(v)
+		}
+	}
 	configMux.Lock()
 	rules = newRules
 	ruleProviders = rp
 	subRules = newSubRule
 	rulesSnap.Store(&rulesSnapshot{
 		rules:         newRules,
+		rulesPlan:     rulesPlan,
 		subRules:      newSubRule,
+		subRulesPlans: subPlans,
 		ruleProviders: rp,
 	})
 	configMux.Unlock()
@@ -310,6 +334,10 @@ func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
 	configMux.Lock()
 	snifferDispatcher = dispatcher
 	sniffingEnable = dispatcher.Enable()
+	snifferSnap.Store(&snifferSnapshot{
+		dispatcher: dispatcher,
+		enabled:    sniffingEnable,
+	})
 	configMux.Unlock()
 }
 
@@ -593,24 +621,41 @@ func processUDP(queue chan C.PacketAdapter) {
 }
 
 func countProxyRequest(proxy C.Proxy, metadata *C.Metadata) {
-	countProxyRequestRecursive(proxy, metadata, map[string]struct{}{})
-}
+	var stackSeen [8]string
+	stackLen := 0
+	var mapSeen map[string]struct{}
 
-func countProxyRequestRecursive(proxy C.Proxy, metadata *C.Metadata, seen map[string]struct{}) {
-	if proxy == nil {
-		return
-	}
-	name := proxy.Name()
-	if _, ok := seen[name]; ok {
-		return
-	}
-	seen[name] = struct{}{}
+	for proxy != nil {
+		name := proxy.Name()
+		if mapSeen != nil {
+			if _, ok := mapSeen[name]; ok {
+				return
+			}
+			mapSeen[name] = struct{}{}
+		} else {
+			for i := 0; i < stackLen; i++ {
+				if stackSeen[i] == name {
+					return
+				}
+			}
+			if stackLen < len(stackSeen) {
+				stackSeen[stackLen] = name
+				stackLen++
+			} else {
+				mapSeen = make(map[string]struct{}, 16)
+				for i := 0; i < stackLen; i++ {
+					mapSeen[stackSeen[i]] = struct{}{}
+				}
+				mapSeen[name] = struct{}{}
+			}
+		}
 
-	adapter := proxy.Adapter()
-	if counter, ok := adapter.(C.RequestCounter); ok {
-		counter.CountRequest(metadata)
+		adapter := proxy.Adapter()
+		if counter, ok := adapter.(C.RequestCounter); ok {
+			counter.CountRequest(metadata)
+		}
+		proxy = adapter.Unwrap(metadata, false)
 	}
-	countProxyRequestRecursive(adapter.Unwrap(metadata, false), metadata, seen)
 }
 
 func handleUDPConn(packet C.PacketAdapter) {
@@ -649,10 +694,12 @@ func handleUDPConn(packet C.PacketAdapter) {
 			return
 		}
 	}
-	configMux.RLock()
-	sniffEnabled := sniffingEnable
-	dispatcher := snifferDispatcher
-	configMux.RUnlock()
+	var sniffEnabled bool
+	var dispatcher *sniffer.Dispatcher
+	if snap := snifferSnap.Load(); snap != nil {
+		sniffEnabled = snap.enabled
+		dispatcher = snap.dispatcher
+	}
 
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
 		sender := newPacketSender()
@@ -764,10 +811,12 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	conn := connCtx.Conn()
 	conn.ResetPeeked() // reset before sniffer
-	configMux.RLock()
-	sniffEnabled := sniffingEnable
-	dispatcher := snifferDispatcher
-	configMux.RUnlock()
+	var sniffEnabled bool
+	var dispatcher *sniffer.Dispatcher
+	if snap := snifferSnap.Load(); snap != nil {
+		sniffEnabled = snap.enabled
+		dispatcher = snap.dispatcher
+	}
 	if sniffEnabled && dispatcher.Enable() {
 		// Try to sniff a domain when `preHandleMetadata` failed, this is usually
 		// caused by a "Fake DNS record missing" error when enhanced-mode is fake-ip.
@@ -1116,37 +1165,63 @@ func formatRuleInfoCMFA(rule C.Rule, metadata *C.Metadata) (ruleType string, rul
 
 func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
 	currentProxies := Proxies()
+	var matchedAdapter C.Proxy
+
+	accept := func(_ C.Rule, ada string) bool {
+		adapter, ok := currentProxies[ada]
+		if !ok {
+			return false
+		}
+
+		// parse multi-layer nesting
+		passed := false
+		for a := adapter; a != nil; a = a.Unwrap(metadata, false) {
+			if a.Type() == C.Pass {
+				passed = true
+				break
+			}
+		}
+		if passed {
+			log.Debugln("%s matched the Pass rule", adapter.Name())
+			return false
+		}
+
+		if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
+			log.Debugln("%s does not support UDP", adapter.Name())
+			return false
+		}
+
+		matchedAdapter = adapter
+		return true
+	}
+
+	if plan := getRulePlan(metadata); plan != nil {
+		if rule, ok := plan.Match(metadata, helper, accept); ok {
+			return matchedAdapter, rule, nil
+		}
+		return currentProxies["DIRECT"], nil, nil
+	}
 
 	for _, rule := range getRules(metadata) {
-		if matched, ada := rule.Match(metadata, helper); matched {
-			adapter, ok := currentProxies[ada]
-			if !ok {
-				continue
-			}
-
-			// parse multi-layer nesting
-			passed := false
-			for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
-				if adapter.Type() == C.Pass {
-					passed = true
-					break
-				}
-			}
-			if passed {
-				log.Debugln("%s matched the Pass rule", adapter.Name())
-				continue
-			}
-
-			if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
-				log.Debugln("%s does not support UDP", adapter.Name())
-				continue
-			}
-
-			return adapter, rule, nil
+		if matched, ada := rule.Match(metadata, helper); matched && accept(rule, ada) {
+			return matchedAdapter, rule, nil
 		}
 	}
 
 	return currentProxies["DIRECT"], nil, nil
+}
+
+func getRulePlan(metadata *C.Metadata) *compiler.Plan {
+	snap := rulesSnap.Load()
+	if snap == nil {
+		return nil
+	}
+	if sr, ok := snap.subRulesPlans[metadata.SpecialRules]; ok {
+		log.Debugln("[Rules] Using rule set %s", metadata.SpecialRules)
+		return sr
+	}
+	log.Debugln("[Rules] Using default rules")
+	return snap.rulesPlan
 }
 
 func getRules(metadata *C.Metadata) []C.Rule {

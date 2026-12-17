@@ -18,6 +18,7 @@ import (
 	"github.com/metacubex/mihomo/component/age"
 	"github.com/metacubex/mihomo/component/generator"
 	"github.com/metacubex/mihomo/component/geodata"
+	"github.com/metacubex/mihomo/component/memory"
 	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
@@ -177,6 +178,10 @@ func main() {
 		}
 		fmt.Printf("configuration file %s test is successful\n", C.Path.Config())
 		return
+	}
+
+	if limit, applied := memory.ApplyDefaultMemoryLimit(); applied {
+		log.Infoln("[ENV] applied default Go memory limit: %d MiB", limit>>20)
 	}
 
 	var options []hub.Option

@@ -18,7 +18,7 @@ func (dw *DomainWildcard) RuleType() C.RuleType {
 }
 
 func (dw *DomainWildcard) Match(metadata *C.Metadata, _ C.RuleMatchHelper) (bool, string) {
-	domain := strings.ToLower(metadata.Host)
+	domain := metadata.HostLower()
 	return wildcard.Match(dw.pattern, domain), dw.adapter
 }
 

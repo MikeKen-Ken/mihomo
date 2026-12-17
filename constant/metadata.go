@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
+	"unsafe"
 )
 
 // SOCKS address types as defined in RFC 1928 section 5.
@@ -214,6 +216,11 @@ type Metadata struct {
 	// RuleDetail stores the detailed match information for RULE-SET
 	// e.g., "DOMAIN-SUFFIX,example.com" when matched by a domain rule inside a rule-set
 	RuleDetail string `json:"-"`
+
+	ruleHostRaw   string
+	ruleHostLower string
+	hostRaw       string
+	hostLower     string
 }
 
 func (m *Metadata) RemoteAddress() string {
@@ -270,6 +277,60 @@ func (m *Metadata) RuleHost() string {
 	} else {
 		return m.SniffHost
 	}
+}
+
+// RuleHostLower returns the lower-cased RuleHost with per-Metadata caching
+// to avoid repeated allocations across linear rule matching.
+// Callers must only invoke it from a single goroutine during rule evaluation;
+// it is not safe for concurrent cross-goroutine mutation/reads on the same Metadata.
+func (m *Metadata) RuleHostLower() string {
+	return cachedLower(m.RuleHost(), &m.ruleHostRaw, &m.ruleHostLower)
+}
+
+// HostLower returns the lower-cased Host with per-Metadata caching.
+// Callers must only invoke it from a single goroutine during rule evaluation;
+// it is not safe for concurrent cross-goroutine mutation/reads on the same Metadata.
+func (m *Metadata) HostLower() string {
+	return cachedLower(m.Host, &m.hostRaw, &m.hostLower)
+}
+
+func cachedLower(raw string, cacheRaw, cacheLower *string) string {
+	if raw == "" {
+		return ""
+	}
+	if *cacheRaw == raw && *cacheLower != "" {
+		return *cacheLower
+	}
+	lower := asciiToLower(raw)
+	*cacheRaw = raw
+	*cacheLower = lower
+	return lower
+}
+
+func asciiToLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			b := make([]byte, len(s))
+			copy(b, s[:i])
+			b[i] = c + ('a' - 'A')
+			for j := i + 1; j < len(s); j++ {
+				cj := s[j]
+				if cj >= 0x80 {
+					return strings.ToLower(s)
+				}
+				if cj >= 'A' && cj <= 'Z' {
+					cj += 'a' - 'A'
+				}
+				b[j] = cj
+			}
+			return unsafe.String(unsafe.SliceData(b), len(b))
+		}
+	}
+	return s
 }
 
 // Pure is used to solve unexpected behavior

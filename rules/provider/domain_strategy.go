@@ -27,7 +27,7 @@ func (d *domainStrategy) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (
 	if d.domainSet == nil {
 		return false, ""
 	}
-	domain := strings.ToLower(metadata.RuleHost())
+	domain := metadata.RuleHostLower()
 	matched, matchedRule := d.domainSet.HasWithMatch(domain)
 	if matched {
 		return true, "DOMAIN-SUFFIX," + matchedRule

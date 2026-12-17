@@ -23,7 +23,7 @@ type DomainSet struct {
 	ranks, selects      []int32
 }
 
-type qElt struct{ s, e, col int }
+type qElt struct{ s, e int }
 
 // NewDomainSet creates a new *DomainSet struct, from a DomainTrie.
 func (t *DomainTrie[T]) NewDomainSet() *DomainSet {
@@ -42,28 +42,32 @@ func (t *DomainTrie[T]) NewDomainSet() *DomainSet {
 	ss := &DomainSet{}
 	lIdx := 0
 
-	queue := []qElt{{0, len(keys), 0}}
-	for i := 0; i < len(queue); i++ {
-		elt := queue[i]
-		if elt.col == len(keys[elt.s]) {
-			elt.s++
-			// a leaf node
-			setBit(&ss.leaves, i, 1)
-		}
-
-		for j := elt.s; j < elt.e; {
-
-			frm := j
-
-			for ; j < elt.e && keys[j][elt.col] == keys[frm][elt.col]; j++ {
+	nodeID := 0
+	queue := make([]qElt, 1, len(keys))
+	queue[0] = qElt{0, len(keys)}
+	next := make([]qElt, 0, len(keys))
+	for col := 0; len(queue) > 0; col++ {
+		for _, elt := range queue {
+			if col == len(keys[elt.s]) {
+				elt.s++
+				// a leaf node
+				setBit(&ss.leaves, nodeID, 1)
 			}
-			queue = append(queue, qElt{frm, j, elt.col + 1})
-			ss.labels = append(ss.labels, keys[frm][elt.col])
-			setBit(&ss.labelBitmap, lIdx, 0)
+
+			for j := elt.s; j < elt.e; {
+				frm := j
+				for ; j < elt.e && keys[j][col] == keys[frm][col]; j++ {
+				}
+				next = append(next, qElt{frm, j})
+				ss.labels = append(ss.labels, keys[frm][col])
+				setBit(&ss.labelBitmap, lIdx, 0)
+				lIdx++
+			}
+			setBit(&ss.labelBitmap, lIdx, 1)
 			lIdx++
+			nodeID++
 		}
-		setBit(&ss.labelBitmap, lIdx, 1)
-		lIdx++
+		queue, next = next, queue[:0]
 	}
 
 	ss.init()
@@ -83,8 +87,19 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 		return false, ""
 	}
 	originalKey := key
-	key = utils.Reverse(key)
-	key = strings.ToLower(key)
+	isASCII := true
+	for i := 0; i < len(key); i++ {
+		if key[i] >= 0x80 {
+			isASCII = false
+			break
+		}
+	}
+	var revLower string
+	n := len(key)
+	if !isASCII {
+		revLower = strings.ToLower(utils.Reverse(key))
+		n = len(revLower)
+	}
 	// no more labels in this node
 	// skip character matching
 	// go to next level
@@ -92,10 +107,19 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 	type wildcardCursor struct {
 		bmIdx, index int
 	}
-	stack := make([]wildcardCursor, 0)
-	for i := 0; i < len(key); i++ {
+	var stackBuf [4]wildcardCursor
+	stack := stackBuf[:0]
+	for i := 0; i < n; i++ {
 	RESTART:
-		c := key[i]
+		var c byte
+		if isASCII {
+			c = key[n-1-i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+		} else {
+			c = revLower[i]
+		}
 		for ; ; bmIdx++ {
 			if getBit(ss.labelBitmap, bmIdx) != 0 {
 				for len(stack) > 0 {
@@ -103,11 +127,19 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 					stack = stack[0 : len(stack)-1]
 					// back wildcard and find next node
 					nextNodeId := countZeros(ss.labelBitmap, ss.ranks, cursor.bmIdx+1)
-					nextBmIdx := selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nextNodeId-1) + 1
 					j := cursor.index
-					for ; j < len(key) && key[j] != domainStepByte; j++ {
+					for ; j < n; j++ {
+						var ch byte
+						if isASCII {
+							ch = key[n-1-j]
+						} else {
+							ch = revLower[j]
+						}
+						if ch == domainStepByte {
+							break
+						}
 					}
-					if j == len(key) {
+					if j == n {
 						if getBit(ss.leaves, nextNodeId) != 0 {
 							// matched by wildcard, return the suffix pattern (strip leading dot to avoid "+..")
 							suffix := originalKey[len(originalKey)-(cursor.index):]
@@ -118,6 +150,7 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 						}
 						continue
 					}
+					nextBmIdx := selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nextNodeId-1) + 1
 					for ; getBit(ss.labelBitmap, nextBmIdx) == 0; nextBmIdx++ {
 						if ss.labels[nextBmIdx-nextNodeId] == domainStepByte {
 							bmIdx = nextBmIdx
@@ -146,12 +179,18 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 				break
 			}
 		}
-		nodeId = countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
-		bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
-		if i == len(key)-1 && getBit(ss.leaves, nodeId) == 0 && len(stack) > 0 {
+		nodeId = bmIdx - nodeId + 1 // countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
+		if i == n-1 {
+			if getBit(ss.leaves, nodeId) != 0 {
+				return true, originalKey
+			}
+			if len(stack) == 0 {
+				return false, ""
+			}
 			bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId)
 			goto RESTART
 		}
+		bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
 	}
 
 	if getBit(ss.leaves, nodeId) != 0 {
@@ -177,7 +216,7 @@ func (ss *DomainSet) keys(f func(key string) bool) {
 			}
 			nextLabel := ss.labels[bmIdx-nodeId]
 			currentKey = append(currentKey, nextLabel)
-			nextNodeId := countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
+			nextNodeId := bmIdx - nodeId + 1 // countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
 			nextBmIdx := selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nextNodeId-1) + 1
 			if !traverse(nextNodeId, nextBmIdx) {
 				return false

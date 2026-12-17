@@ -11,10 +11,11 @@ import (
 
 type Process struct {
 	Base
-	pattern  string
-	adapter  string
-	ruleType C.RuleType
-	regexp   *regexp2.Regexp
+	pattern      string
+	patternLower string
+	adapter      string
+	ruleType     C.RuleType
+	regexp       *regexp2.Regexp
 }
 
 func (ps *Process) Payload() string {
@@ -46,7 +47,7 @@ func (ps *Process) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, 
 		match, _ := ps.regexp.MatchString(target)
 		return match, ps.adapter
 	case C.ProcessNameWildcard, C.ProcessPathWildcard:
-		return wildcard.Match(strings.ToLower(ps.pattern), strings.ToLower(target)), ps.adapter
+		return wildcard.Match(ps.patternLower, strings.ToLower(target)), ps.adapter
 	default:
 		return strings.EqualFold(target, ps.pattern), ps.adapter
 	}
@@ -54,10 +55,11 @@ func (ps *Process) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, 
 
 func NewProcess(pattern string, adapter string, ruleType C.RuleType) (*Process, error) {
 	ps := &Process{
-		Base:     Base{},
-		pattern:  pattern,
-		adapter:  adapter,
-		ruleType: ruleType,
+		Base:         Base{},
+		pattern:      pattern,
+		patternLower: strings.ToLower(pattern),
+		adapter:      adapter,
+		ruleType:     ruleType,
 	}
 	switch ps.ruleType {
 	case C.ProcessNameRegex, C.ProcessPathRegex:

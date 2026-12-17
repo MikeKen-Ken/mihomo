@@ -8,8 +8,9 @@ import (
 
 type DomainSuffix struct {
 	Base
-	suffix  string
-	adapter string
+	suffix    string
+	dotSuffix string
+	adapter   string
 }
 
 func (ds *DomainSuffix) RuleType() C.RuleType {
@@ -17,8 +18,8 @@ func (ds *DomainSuffix) RuleType() C.RuleType {
 }
 
 func (ds *DomainSuffix) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
-	domain := strings.ToLower(metadata.RuleHost())
-	return strings.HasSuffix(domain, "."+ds.suffix) || domain == ds.suffix, ds.adapter
+	domain := metadata.RuleHostLower()
+	return strings.HasSuffix(domain, ds.dotSuffix) || domain == ds.suffix, ds.adapter
 }
 
 func (ds *DomainSuffix) Adapter() string {
@@ -30,10 +31,12 @@ func (ds *DomainSuffix) Payload() string {
 }
 
 func NewDomainSuffix(suffix string, adapter string) *DomainSuffix {
+	lower := strings.ToLower(suffix)
 	return &DomainSuffix{
-		Base:    Base{},
-		suffix:  strings.ToLower(suffix),
-		adapter: adapter,
+		Base:      Base{},
+		suffix:    lower,
+		dotSuffix: "." + lower,
+		adapter:   adapter,
 	}
 }
 

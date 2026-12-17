@@ -17,7 +17,7 @@ func (d *Domain) RuleType() C.RuleType {
 }
 
 func (d *Domain) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
-	domain := strings.ToLower(metadata.RuleHost())
+	domain := metadata.RuleHostLower()
 	return domain == d.domain, d.adapter
 }
 

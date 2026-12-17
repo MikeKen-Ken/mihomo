@@ -98,6 +98,10 @@ type quicPacketSender struct {
 	closed  bool
 }
 
+func (q *quicPacketSender) Upstream() any {
+	return q.PacketSender
+}
+
 // Send will send PacketAdapter nonblocking
 // the implement must call UDPPacket.Drop() inside Send
 func (q *quicPacketSender) Send(current constant.PacketAdapter) {
