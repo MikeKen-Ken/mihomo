@@ -7,6 +7,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 )
 
 // Recovery uses a small rolling window. Return at the first verified success,
@@ -31,6 +32,7 @@ func (hc *HealthCheck) recoverCandidates(url string, status utils.IntRanges[uint
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].fresh && !ordered[j].fresh })
 	ctx, cancel := context.WithCancel(hc.ctx)
 	defer cancel()
+	collector := C.NewConnectivityStatsCollector()
 	limit := min(EffectiveHealthCheckWorkerLimit(), len(ordered))
 	results := make(chan bool, limit)
 	launch := func(proxy C.Proxy) {
@@ -44,7 +46,8 @@ func (hc *HealthCheck) recoverCandidates(url string, status utils.IntRanges[uint
 				results <- false
 				return
 			}
-			probe, done := context.WithTimeout(C.WithHealthCheckSourceName(ctx, hc.name), hc.timeout)
+			probeBase := C.WithDeferredConnectivityStats(C.WithHealthCheckSourceName(ctx, hc.name), collector)
+			probe, done := context.WithTimeout(probeBase, hc.timeout)
 			defer done()
 			_, err := proxy.URLTest(probe, url, status)
 			results <- err == nil && probe.Err() == nil && proxy.AliveForTestUrl(url)
@@ -59,10 +62,17 @@ func (hc *HealthCheck) recoverCandidates(url string, status utils.IntRanges[uint
 	for active > 0 {
 		select {
 		case <-ctx.Done():
+			if len(ordered) >= 2 {
+				collector.Drain()
+			} else {
+				C.CommitConnectivitySamples(collector.Drain())
+			}
 			return false
 		case healthy := <-results:
 			active--
 			if healthy {
+				cancel()
+				C.CommitConnectivitySamples(collector.Drain())
 				return true
 			}
 			// If the small ready set fails, widen the search without exceeding
@@ -73,6 +83,12 @@ func (hc *HealthCheck) recoverCandidates(url string, status utils.IntRanges[uint
 				active++
 			}
 		}
+	}
+	if len(ordered) >= 2 {
+		collector.Drain()
+		log.Warnln("[%s] 故障恢复探测全部 %d 个候选节点均失败，疑似本机网络中断，已跳过连通性扣分", hc.name, len(ordered))
+	} else {
+		C.CommitConnectivitySamples(collector.Drain())
 	}
 	return false
 }

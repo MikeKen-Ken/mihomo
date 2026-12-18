@@ -20,7 +20,7 @@ jobs:
       - name: Recovery and concurrency regression gate
         env:
           CGO_ENABLED: '1'
-        run: go test -race ./networkrecovery ./dns ./adapter ./adapter/outboundgroup ./adapter/provider ./hub/route ./hub/executor ./component/pool ./listener/sing_tun ./tunnel/statistic ./component/sniffer ./constant ./rules/common ./rules/compiler ./rules/logic_test ./rules/provider ./common/pool ./component/memory ./component/trie ./component/geodata/memconservative ./common/convert ./tunnel ./config ./listener/config
+        run: go test -race ./component/iface ./networkrecovery ./dns ./adapter ./adapter/outboundgroup ./adapter/provider ./hub/route ./hub/executor ./component/pool ./listener/sing_tun ./tunnel/statistic ./component/sniffer ./constant ./rules/common ./rules/compiler ./rules/logic_test ./rules/provider ./common/pool ./component/memory ./component/trie ./component/geodata/memconservative ./common/convert ./tunnel ./config ./listener/config
   build:
     needs: recovery-tests
     runs-on: ubuntu-latest

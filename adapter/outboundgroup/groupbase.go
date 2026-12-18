@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
@@ -34,6 +35,7 @@ const (
 const (
 	maxConnectTimesTestCooldown   = 30 * time.Second
 	maxFailedTimesSuccessCooldown = 15 * time.Second
+	maxFailedTimesAllDeadCooldown = 20 * time.Second
 )
 
 type connectTimesState struct {
@@ -64,6 +66,8 @@ type GroupBase struct {
 	failedTime                time.Time
 	lastFailedPrecheckOKProxy string
 	lastFailedPrecheckOKAt    time.Time
+	lastAllDeadAt             time.Time
+	lastAllDeadGen            uint64
 	nowFn                     func() time.Time
 	failedTesting             atomic.Bool
 	connectStateOnce          sync.Once
@@ -468,12 +472,24 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 			return
 		}
 
+		if iface.IsLocalNetworkUnavailableError(testErr) || iface.IsLocalNetworkUnavailableError(retryErr) {
+			log.Warnln("[App] %s skipping failure stats and recovery\tgroup=%s\tproxy=%s\treason=local network unavailable", trigger, gb.Name(), proxy.Name())
+			gb.resetFailedTimes()
+			return
+		}
+
 		log.Warnln("[App] %s check result\t%s\t%s\tfailed\t%v", trigger, gb.Name(), proxy.Name(), retryErr)
 		log.Warnln("[App] %s triggered health check\tgroup=%s\tproxy=%s\treason=retry failed", trigger, gb.Name(), proxy.Name())
 		log.Infoln("Proxy group %s current proxy %s failed %s precheck twice; triggering health check", gb.Name(), proxy.Name(), trigger)
 		recordProbeHealth(proxy, testURL, 0, false)
-		recordConclusivePrecheck(trigger, proxy.Name(), 0, timeoutMs)
-		callbacks.onFailure()
+		if callbacks.onFailure != nil {
+			callbacks.onFailure()
+		}
+		if !gb.wasAllDeadSince(started) {
+			recordConclusivePrecheck(trigger, proxy.Name(), 0, timeoutMs)
+		} else {
+			log.Warnln("[App] %s skipped conclusive failure stats\tgroup=%s\tproxy=%s\treason=all candidates failed", trigger, gb.Name(), proxy.Name())
+		}
 	}()
 }
 
@@ -505,6 +521,32 @@ func (gb *GroupBase) recordFailedPrecheckSuccess(proxyName string) {
 	gb.lastFailedPrecheckOKProxy = proxyName
 	gb.lastFailedPrecheckOKAt = gb.now()
 	gb.failedTestMux.Unlock()
+}
+
+func (gb *GroupBase) recordAllDead(at time.Time) {
+	gb.failedTestMux.Lock()
+	gb.lastAllDeadAt = at
+	gb.lastAllDeadGen = iface.CacheGeneration()
+	gb.failedTestMux.Unlock()
+}
+
+func (gb *GroupBase) clearAllDead() {
+	gb.failedTestMux.Lock()
+	gb.lastAllDeadAt = time.Time{}
+	gb.lastAllDeadGen = 0
+	gb.failedTestMux.Unlock()
+}
+
+func (gb *GroupBase) inAllDeadCooldownLocked(now time.Time) bool {
+	return !gb.lastAllDeadAt.IsZero() &&
+		gb.lastAllDeadGen == iface.CacheGeneration() &&
+		now.Sub(gb.lastAllDeadAt) < maxFailedTimesAllDeadCooldown
+}
+
+func (gb *GroupBase) wasAllDeadSince(started time.Time) bool {
+	gb.failedTestMux.Lock()
+	defer gb.failedTestMux.Unlock()
+	return !gb.lastAllDeadAt.IsZero() && !gb.lastAllDeadAt.Before(started)
 }
 
 func (gb *GroupBase) resetFailedTimes() {
@@ -551,7 +593,8 @@ func (gb *GroupBase) MaxConnectTimes() int {
 func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
 	defer gb.resetConnectTimes()
 
-	testCtx := C.WithHealthCheckSourceName(ctx, gb.Name())
+	collector := C.NewConnectivityStatsCollector()
+	testCtx := C.WithDeferredConnectivityStats(C.WithHealthCheckSourceName(ctx, gb.Name()), collector)
 
 	var wg sync.WaitGroup
 	var lock sync.Mutex
@@ -572,6 +615,13 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 		}()
 	}
 	wg.Wait()
+
+	if len(mp) > 0 || len(proxies) < 2 {
+		C.CommitConnectivitySamples(collector.Drain())
+	} else {
+		collector.Drain()
+		log.Warnln("[%s] 测速全部 %d 个节点均超时，疑似本机网络中断，已跳过连通性扣分", gb.Name(), len(proxies))
+	}
 
 	if len(mp) == 0 {
 		return mp, fmt.Errorf("get delay: all proxies timeout")
@@ -608,6 +658,9 @@ func (gb *GroupBase) handleDialFailed(ctx context.Context, err error, proxy C.Pr
 	if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
 		return
 	}
+	if iface.IsLocalNetworkUnavailableError(err) {
+		return
+	}
 	if gb.shouldSuppressDialFailureStats(ctx) {
 		return
 	}
@@ -637,7 +690,11 @@ func (gb *GroupBase) handleDialFailed(ctx context.Context, err error, proxy C.Pr
 			}
 		}
 		if gb.failedTimes >= gb.maxFailedTimes {
-			if proxyName != "" &&
+			if gb.inAllDeadCooldownLocked(now) {
+				log.Debugln("[App] max-failed-times all-dead cooldown suppressed precheck\tgroup=%s\tproxy=%s\tcount=%d", gb.Name(), proxyName, gb.failedTimes)
+				gb.failedTimes = 0
+				gb.failedTime = time.Time{}
+			} else if proxyName != "" &&
 				gb.lastFailedPrecheckOKProxy == proxyName &&
 				!gb.lastFailedPrecheckOKAt.IsZero() &&
 				now.Sub(gb.lastFailedPrecheckOKAt) < maxFailedTimesSuccessCooldown {
@@ -708,8 +765,12 @@ func (gb *GroupBase) healthCheckCandidate(testURL string, expectedStatusText str
 	gb.resetFailedTimes()
 	gb.resetConnectTimes()
 	if ready == nil {
+		if len(targetNames) >= 2 {
+			gb.recordAllDead(gb.now())
+		}
 		networkrecovery.RecordEvent("backup-unavailable", started)
 	} else {
+		gb.clearAllDead()
 		networkrecovery.RecordEvent("backup-verified", started)
 	}
 	return ready, true
@@ -726,6 +787,7 @@ func (gb *GroupBase) healthCheckTargetNames() map[string]struct{} {
 
 func (gb *GroupBase) onDialSuccess() {
 	if !gb.failedTesting.Load() {
+		gb.clearAllDead()
 		gb.resetFailedTimes()
 	}
 }

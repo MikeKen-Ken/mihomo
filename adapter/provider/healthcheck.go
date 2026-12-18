@@ -302,6 +302,7 @@ func (hc *HealthCheck) execute(url, uid string, option *extraOption, stopOnFirst
 	}
 
 	anyHealthy := false
+	collector := C.NewConnectivityStatsCollector()
 	for start := 0; start < len(targets); start += workerLimit {
 		end := start + workerLimit
 		if end > len(targets) {
@@ -315,7 +316,7 @@ func (hc *HealthCheck) execute(url, uid string, option *extraOption, stopOnFirst
 		for _, proxy := range batch {
 			p := proxy
 			b.Go(func() error {
-				base := C.WithHealthCheckSourceName(hc.ctx, hc.name)
+				base := C.WithDeferredConnectivityStats(C.WithHealthCheckSourceName(hc.ctx, hc.name), collector)
 				if !AcquireHealthCheckWorker(base) {
 					return nil
 				}
@@ -335,12 +336,19 @@ func (hc *HealthCheck) execute(url, uid string, option *extraOption, stopOnFirst
 
 		_ = b.Wait()
 		if foundHealthy && stopOnFirstHealthy {
+			C.CommitConnectivitySamples(collector.Drain())
 			log.Infoln("[%s] 已测得可用节点，结束该 URL 后续批次检测，url: %s, id: {%s}", hc.name, url, uid)
 			return true
 		}
 		if foundHealthy {
 			anyHealthy = true
 		}
+	}
+	if anyHealthy || len(targets) < 2 {
+		C.CommitConnectivitySamples(collector.Drain())
+	} else {
+		collector.Drain()
+		log.Warnln("[%s] 本轮健康检测全部 %d 个节点均失败，疑似本机网络中断，已跳过连通性扣分，url: %s, id: {%s}", hc.name, len(targets), url, uid)
 	}
 	if stopOnFirstHealthy && !anyHealthy {
 		log.Infoln("[%s] 该 URL 全部批次均未测得可用节点，url: %s, id: {%s}", hc.name, url, uid)

@@ -387,6 +387,36 @@ func recordDesktopConnectivityStatsAsync(proxyName string, delay int, timeoutMs 
 	})
 }
 
+func recordDesktopConnectivityStatsBatch(samples []C.ConnectivitySample) {
+	if len(samples) == 0 {
+		return
+	}
+	now := time.Now()
+	batch := make([]desktopStatsSample, 0, len(samples))
+	for _, s := range samples {
+		switch s.ProxyName {
+		case "", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+			continue
+		}
+		if s.Delay == -2 || s.Delay == -1 {
+			continue
+		}
+		effectiveTimeout := s.TimeoutMs
+		if effectiveTimeout <= 0 {
+			effectiveTimeout = desktopDefaultPenaltyDelayMs
+		}
+		isSuccess := s.Delay > 0 && s.Delay < effectiveTimeout
+		batch = append(batch, desktopStatsSample{
+			name: s.ProxyName, delay: s.Delay, timeout: effectiveTimeout,
+			success: isSuccess, at: now,
+		})
+	}
+	if len(batch) == 0 {
+		return
+	}
+	desktopStatsWriter.recordBatch(batch)
+}
+
 func FlushDesktopConnectivityStats() {
 	desktopStatsWriter.flush()
 }

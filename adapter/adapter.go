@@ -13,6 +13,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -251,6 +252,18 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 
 // URLTest get the delay for the specified URL
 // implements C.Proxy
+func init() {
+	C.SetConnectivitySamplesRecorder(RecordConnectivitySamples)
+}
+
+func recordConnectivityOrDefer(ctx context.Context, proxyName string, delay int, timeoutMs int) {
+	if collector := C.DeferredConnectivityStats(ctx); collector != nil {
+		collector.Add(proxyName, delay, timeoutMs)
+		return
+	}
+	recordProxyConnectivityTest(proxyName, delay, timeoutMs)
+}
+
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
 	ctx = C.WithSuppressGroupOutboundFailureStats(ctx)
 	timeoutMs := 5000
@@ -286,6 +299,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			if err == nil && !satisfied {
 				err = fmt.Errorf("connectivity probe returned an unexpected HTTP status")
 			}
+			return
+		}
+		if iface.IsLocalNetworkUnavailableError(err) {
 			return
 		}
 		alive := err == nil && satisfied
@@ -324,7 +340,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			delayVal = 0
 		}
 		if !isPolicyGroupAdapter(p.ProxyAdapter) {
-			recordProxyConnectivityTest(p.Name(), delayVal, timeoutMs)
+			recordConnectivityOrDefer(ctx, p.Name(), delayVal, timeoutMs)
 		}
 	}()
 
@@ -415,6 +431,12 @@ func RecordConnectivitySample(proxyName string, delay int, timeoutMs int) {
 // blocking the caller on disk fsync or cross-process file locks.
 func RecordConnectivitySampleAsync(proxyName string, delay int, timeoutMs int) {
 	recordProxyConnectivityTestAsync(proxyName, delay, timeoutMs)
+}
+
+// RecordConnectivitySamples commits a batch of deferred observations collected
+// during a health check or recovery sweep after confirming the local network is up.
+func RecordConnectivitySamples(samples []C.ConnectivitySample) {
+	recordProxyConnectivityTests(samples)
 }
 
 // FlushConnectivityStats flushes any debounced connectivity statistics on graceful shutdown.

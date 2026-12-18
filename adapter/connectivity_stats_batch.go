@@ -25,6 +25,7 @@ type desktopStatsSample struct {
 
 type desktopStatsRequest struct {
 	sample    desktopStatsSample
+	samples   []desktopStatsSample
 	done      chan struct{}
 	flushOnly bool
 }
@@ -63,6 +64,16 @@ func (w *desktopStatsBatchWriter) recordAsync(sample desktopStatsSample) {
 	case w.requests <- desktopStatsRequest{sample: sample}:
 	default:
 	}
+}
+
+func (w *desktopStatsBatchWriter) recordBatch(samples []desktopStatsSample) {
+	if len(samples) == 0 {
+		return
+	}
+	w.ensureStarted()
+	done := make(chan struct{})
+	w.requests <- desktopStatsRequest{samples: samples, done: done}
+	<-done
 }
 
 func (w *desktopStatsBatchWriter) flush() {
@@ -157,7 +168,11 @@ func runDesktopStatsBatchesWithFlush(
 				hasSync = true
 			}
 			if !request.flushOnly {
-				samples = append(samples, request.sample)
+				if len(request.samples) > 0 {
+					samples = append(samples, request.samples...)
+				} else {
+					samples = append(samples, request.sample)
+				}
 			}
 		}
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/singledo"
@@ -32,7 +33,10 @@ type ifaceCache struct {
 	ifTable     bart.Table[*Interface]
 }
 
-var caches = singledo.NewSingle[*ifaceCache](time.Second * 20)
+var (
+	caches          = singledo.NewSingle[*ifaceCache](time.Second * 20)
+	cacheGeneration atomic.Uint64
+)
 
 func getCache() (*ifaceCache, error) {
 	value, err, _ := caches.Do(func() (*ifaceCache, error) {
@@ -148,6 +152,11 @@ func IsLocalIp(addr netip.Addr) (bool, error) {
 
 func FlushCache() {
 	caches.Reset()
+	cacheGeneration.Add(1)
+}
+
+func CacheGeneration() uint64 {
+	return cacheGeneration.Load()
 }
 
 func (iface *Interface) PickIPv4Addr(destination netip.Addr) (netip.Prefix, error) {

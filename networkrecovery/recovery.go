@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
@@ -56,6 +57,7 @@ func (coreActions) resetDNS() {
 
 func (coreActions) resetRoute() (int, error) {
 	tunnel.CloseAllConnections()
+	iface.FlushCache()
 	// Clear DNS cache and reset upstream DNS connections without flushing the Fake-IP pool;
 	// wiping Fake-IP resets the cursor to 198.18.0.3 and causes reverse-lookup failures and IP reuse collisions.
 	resolver.ClearCache()
