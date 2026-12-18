@@ -68,6 +68,7 @@ type GroupBase struct {
 	lastFailedPrecheckOKAt    time.Time
 	lastAllDeadAt             time.Time
 	lastAllDeadGen            uint64
+	allDeadSeq                uint64
 	nowFn                     func() time.Time
 	failedTesting             atomic.Bool
 	connectStateOnce          sync.Once
@@ -482,10 +483,11 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 		log.Warnln("[App] %s triggered health check\tgroup=%s\tproxy=%s\treason=retry failed", trigger, gb.Name(), proxy.Name())
 		log.Infoln("Proxy group %s current proxy %s failed %s precheck twice; triggering health check", gb.Name(), proxy.Name(), trigger)
 		recordProbeHealth(proxy, testURL, 0, false)
+		allDeadBefore := gb.allDeadSequence()
 		if callbacks.onFailure != nil {
 			callbacks.onFailure()
 		}
-		if !gb.wasAllDeadSince(started) {
+		if gb.allDeadSequence() == allDeadBefore {
 			recordConclusivePrecheck(trigger, proxy.Name(), 0, timeoutMs)
 		} else {
 			log.Warnln("[App] %s skipped conclusive failure stats\tgroup=%s\tproxy=%s\treason=all candidates failed", trigger, gb.Name(), proxy.Name())
@@ -527,6 +529,7 @@ func (gb *GroupBase) recordAllDead(at time.Time) {
 	gb.failedTestMux.Lock()
 	gb.lastAllDeadAt = at
 	gb.lastAllDeadGen = iface.CacheGeneration()
+	gb.allDeadSeq++
 	gb.failedTestMux.Unlock()
 }
 
@@ -543,10 +546,10 @@ func (gb *GroupBase) inAllDeadCooldownLocked(now time.Time) bool {
 		now.Sub(gb.lastAllDeadAt) < maxFailedTimesAllDeadCooldown
 }
 
-func (gb *GroupBase) wasAllDeadSince(started time.Time) bool {
+func (gb *GroupBase) allDeadSequence() uint64 {
 	gb.failedTestMux.Lock()
 	defer gb.failedTestMux.Unlock()
-	return !gb.lastAllDeadAt.IsZero() && !gb.lastAllDeadAt.Before(started)
+	return gb.allDeadSeq
 }
 
 func (gb *GroupBase) resetFailedTimes() {
