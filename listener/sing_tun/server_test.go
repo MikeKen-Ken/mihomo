@@ -55,3 +55,20 @@ func (fakeInterfaceFinder) Interfaces() []control.Interface                { ret
 func (fakeInterfaceFinder) ByName(string) (*control.Interface, error)      { return nil, nil }
 func (fakeInterfaceFinder) ByAddr(netip.Addr) (*control.Interface, error)  { return nil, nil }
 func (fakeInterfaceFinder) ByIndex(int) (*control.Interface, error)        { return nil, nil }
+
+func TestSanitizeProcessorsPerChannel(t *testing.T) {
+	tests := []struct {
+		in   int
+		want int
+	}{
+		{in: -1, want: 0},
+		{in: 0, want: 0},
+		{in: 1, want: 1},
+		{in: 4, want: 4},
+	}
+	for _, tc := range tests {
+		if got := sanitizeProcessorsPerChannel(tc.in); got != tc.want {
+			t.Fatalf("sanitizeProcessorsPerChannel(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}

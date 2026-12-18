@@ -418,6 +418,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		InterfaceMonitor:                      defaultInterfaceMonitor,
 		EXP_RecvMsgX:                          options.RecvMsgX,
 		EXP_SendMsgX:                          options.SendMsgX,
+		EXP_ProcessorsPerChannel:              sanitizeProcessorsPerChannel(options.ProcessorsPerChannel),
 	}
 
 	if options.AutoRedirect {
@@ -732,4 +733,11 @@ func (l *Listener) Config() LC.Tun {
 
 func (l *Listener) Address() string {
 	return l.addrStr
+}
+
+func sanitizeProcessorsPerChannel(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
 }

@@ -230,6 +230,12 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 			host, err := s.SniffData(bytes)
 			var e *errNeedAtLeastData
 			if errors.As(err, &e) {
+				// Reject an unmet oversized request before SetReadDeadline/Peek so
+				// Peek does not block filling the bounded buffer first.
+				if r := conn.Reader(); r != nil && e.length > r.Size() && e.length > conn.Buffered() {
+					log.Debugln("[嗅探] [%s] [%s] 请求长度(%d)超出缓冲区上限(%d)，跳过", metadata.DstIP, s.Protocol(), e.length, r.Size())
+					continue
+				}
 				//log.Debugln("[Sniffer] [%s] [%s] %v, got length: %d", metadata.DstIP, s.Protocol(), e, len(bytes))
 				_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
 				bytes, err = conn.Peek(e.length)
