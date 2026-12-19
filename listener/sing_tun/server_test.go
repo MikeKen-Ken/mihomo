@@ -72,3 +72,40 @@ func TestSanitizeProcessorsPerChannel(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultInterfaceTransitionTracker(t *testing.T) {
+	t.Run("cold_start_and_recovery_and_switch", func(t *testing.T) {
+		var tr defaultInterfaceTransitionTracker
+		eth0 := &control.Interface{Name: "eth0"}
+		wlan0 := &control.Interface{Name: "wlan0"}
+
+		if tr.observe(eth0) {
+			t.Fatal("cold-start initial interface must not trigger settling")
+		}
+		if tr.observe(eth0) {
+			t.Fatal("duplicate same interface must not trigger settling")
+		}
+		if tr.observe(nil) {
+			t.Fatal("interface loss must not trigger settling until recovery")
+		}
+		if !tr.observe(eth0) {
+			t.Fatal("recovery after interface loss must trigger settling")
+		}
+		if tr.observe(eth0) {
+			t.Fatal("steady interface after recovery must not re-trigger settling")
+		}
+		if !tr.observe(wlan0) {
+			t.Fatal("switching to a different interface must trigger settling")
+		}
+	})
+
+	t.Run("cold_start_nil_before_first_interface", func(t *testing.T) {
+		var tr defaultInterfaceTransitionTracker
+		if tr.observe(nil) {
+			t.Fatal("cold-start nil must not trigger settling")
+		}
+		if tr.observe(&control.Interface{Name: "eth0"}) {
+			t.Fatal("first interface after cold-start nil must not trigger settling")
+		}
+	})
+}

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	C "github.com/metacubex/mihomo/constant"
 )
 
 type fakeActions struct {
@@ -151,5 +153,26 @@ func TestTrafficReadNeverWaitsForRecoveryLock(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("application read waited for recovery's connection-close lock")
+	}
+}
+
+func TestSettlingWindowArmedOnlyOnRouteChanged(t *testing.T) {
+	t.Cleanup(C.ClearConnectivityStatsSettlingWindow)
+	m := newManager(&fakeActions{}, time.Now)
+
+	C.ClearConnectivityStatsSettlingWindow()
+	m.Recover(Request{Kind: KindDNSChanged})
+	if C.IsConnectivityStatsSettling() {
+		t.Fatal("KindDNSChanged must not arm connectivity stats settling window")
+	}
+
+	m.Recover(Request{Kind: KindDNSFailure})
+	if C.IsConnectivityStatsSettling() {
+		t.Fatal("KindDNSFailure must not arm connectivity stats settling window")
+	}
+
+	m.Recover(Request{Kind: KindRouteChanged})
+	if !C.IsConnectivityStatsSettling() {
+		t.Fatal("KindRouteChanged must arm connectivity stats settling window")
 	}
 }

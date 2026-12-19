@@ -505,6 +505,9 @@ func recordConclusivePrecheck(trigger, proxyName string, delay uint16, timeoutMs
 	if trigger != "max-failed-times" && trigger != "max-connect-times" {
 		return
 	}
+	if C.IsConnectivityStatsSettling() {
+		return
+	}
 	recordFailedTimesConnectivity(proxyName, int(delay), timeoutMs)
 }
 

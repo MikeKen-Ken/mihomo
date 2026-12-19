@@ -237,3 +237,25 @@ func TestGroupBaseURLTestAllDeadDiscardsAndPartialCommits(t *testing.T) {
 		}
 	})
 }
+
+func TestConclusivePrecheckSkippedSymmetricallyDuringSettlingWindow(t *testing.T) {
+	t.Cleanup(C.ClearConnectivityStatsSettlingWindow)
+	var samples atomic.Int32
+	previous := recordFailedTimesConnectivity
+	recordFailedTimesConnectivity = func(string, int, int) { samples.Add(1) }
+	t.Cleanup(func() { recordFailedTimesConnectivity = previous })
+
+	C.ArmConnectivityStatsSettlingWindow(2 * time.Second)
+	recordConclusivePrecheck("max-failed-times", "node-a", 20, 5000)
+	recordConclusivePrecheck("max-failed-times", "node-a", 0, 5000)
+	recordConclusivePrecheck("max-connect-times", "node-a", 20, 5000)
+	if got := samples.Load(); got != 0 {
+		t.Fatalf("expected 0 precheck stats during settling window, got %d", got)
+	}
+
+	C.ClearConnectivityStatsSettlingWindow()
+	recordConclusivePrecheck("max-failed-times", "node-a", 20, 5000)
+	if got := samples.Load(); got != 1 {
+		t.Fatalf("expected 1 precheck stat after settling cleared, got %d", got)
+	}
+}

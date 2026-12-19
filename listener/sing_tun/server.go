@@ -357,11 +357,15 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			return
 		}
 		l.defaultInterfaceMonitor = defaultInterfaceMonitor
+		ifaceTracker := &defaultInterfaceTransitionTracker{}
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
 			if defaultInterface != nil {
 				log.Warnln("[TUN] 监控检测到默认网卡已变更 => %s", defaultInterface.Name)
 			} else {
 				log.Errorln("[TUN] 监控检测到默认网卡丢失")
+			}
+			if ifaceTracker.observe(defaultInterface) {
+				C.ArmConnectivityStatsSettlingWindow(C.RouteSettlingStatsGrace)
 			}
 			iface.FlushCache()
 			resolver.ResetConnection() // reset resolver's connection after default interface changed
@@ -740,4 +744,35 @@ func sanitizeProcessorsPerChannel(v int) int {
 		return 0
 	}
 	return v
+}
+
+type defaultInterfaceTransitionTracker struct {
+	mu            sync.Mutex
+	initialized   bool
+	lost          bool
+	lastIfaceName string
+}
+
+// observe returns true when an active default interface recovers after loss or
+// switches to a different interface (never on cold-start initialization).
+func (t *defaultInterfaceTransitionTracker) observe(defaultInterface *control.Interface) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if defaultInterface == nil {
+		if t.initialized {
+			t.lost = true
+		}
+		return false
+	}
+	name := defaultInterface.Name
+	if !t.initialized {
+		t.initialized = true
+		t.lost = false
+		t.lastIfaceName = name
+		return false
+	}
+	changed := t.lost || (name != "" && name != t.lastIfaceName)
+	t.lost = false
+	t.lastIfaceName = name
+	return changed
 }

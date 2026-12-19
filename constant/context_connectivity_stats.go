@@ -4,7 +4,42 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// RouteSettlingStatsGrace suppresses persistent connectivity stats writes for a
+// brief window after an OS route change, sleep/resume, or default-interface
+// recovery while keeping live health checks and failover active.
+const RouteSettlingStatsGrace = 5 * time.Second
+
+var routeSettlingUntilNano atomic.Int64
+
+// ArmConnectivityStatsSettlingWindow extends the symmetric stats-settling
+// window up to now + duration without accumulating across repeated events.
+func ArmConnectivityStatsSettlingWindow(duration time.Duration) {
+	if duration <= 0 {
+		return
+	}
+	target := time.Now().Add(duration).UnixNano()
+	for {
+		current := routeSettlingUntilNano.Load()
+		if target <= current {
+			return
+		}
+		if routeSettlingUntilNano.CompareAndSwap(current, target) {
+			return
+		}
+	}
+}
+
+func IsConnectivityStatsSettling() bool {
+	until := routeSettlingUntilNano.Load()
+	return until > 0 && time.Now().UnixNano() < until
+}
+
+func ClearConnectivityStatsSettlingWindow() {
+	routeSettlingUntilNano.Store(0)
+}
 
 type deferredConnectivityStatsKey struct{}
 

@@ -104,3 +104,42 @@ func TestURLTestDeferredConnectivityStatsDiscardAndCommit(t *testing.T) {
 		t.Fatalf("deferred-fail failure = %d, want 1", got)
 	}
 }
+
+func TestURLTestSettlingWindowSkipsStatsSymmetricallyButUpdatesHealth(t *testing.T) {
+	t.Cleanup(C.ClearConnectivityStatsSettlingWindow)
+	previous := C.Path.HomeDir()
+	home := t.TempDir()
+	C.SetHomeDir(home)
+	t.Cleanup(func() { C.SetHomeDir(previous) })
+
+	server := startTwoShotHEADServer(t, 5*time.Millisecond, 5*time.Millisecond)
+	okProxy := NewProxy(&delayedDialAdapter{Base: outbound.NewBase(outbound.BaseOption{Name: "settle-ok", Type: C.Direct})})
+	failProxy := NewProxy(&failingDelayAdapter{Base: outbound.NewBase(outbound.BaseOption{Name: "settle-fail", Type: C.Direct})})
+
+	C.ArmConnectivityStatsSettlingWindow(2 * time.Second)
+	collector := C.NewConnectivityStatsCollector()
+	ctx := C.WithDeferredConnectivityStats(C.WithDelayTestTimeoutMs(context.Background(), 1000), collector)
+
+	if _, err := okProxy.URLTest(ctx, server.URL, nil); err != nil {
+		t.Fatalf("expected okProxy success, got %v", err)
+	}
+	if _, err := failProxy.URLTest(ctx, server.URL, nil); err == nil {
+		t.Fatal("expected failProxy failure")
+	}
+
+	// Live health/history must still update for failover responsiveness.
+	if !okProxy.alive.Load() || len(okProxy.DelayHistory()) != 1 {
+		t.Fatalf("okProxy live health not updated during settling: alive=%t history=%d", okProxy.alive.Load(), len(okProxy.DelayHistory()))
+	}
+	if failProxy.alive.Load() || len(failProxy.DelayHistory()) != 1 {
+		t.Fatalf("failProxy live health not updated during settling: alive=%t history=%d", failProxy.alive.Load(), len(failProxy.DelayHistory()))
+	}
+
+	// Persistent connectivity stats must stay symmetrically empty (neither success nor failure).
+	if buffered := collector.Drain(); len(buffered) != 0 {
+		t.Fatalf("expected 0 buffered samples during settling window, got %+v", buffered)
+	}
+	if _, err := os.Stat(filepath.Join(home, desktopConnectivityStatsFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no stats file written during settling window, stat err=%v", err)
+	}
+}

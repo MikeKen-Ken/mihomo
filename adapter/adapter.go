@@ -257,6 +257,9 @@ func init() {
 }
 
 func recordConnectivityOrDefer(ctx context.Context, proxyName string, delay int, timeoutMs int) {
+	if C.IsConnectivityStatsSettling() {
+		return
+	}
 	if collector := C.DeferredConnectivityStats(ctx); collector != nil {
 		collector.Add(proxyName, delay, timeoutMs)
 		return

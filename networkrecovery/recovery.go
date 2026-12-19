@@ -7,6 +7,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
@@ -180,6 +181,7 @@ func (m *Manager) Recover(request Request) Report {
 	case KindRouteChanged:
 		m.lastDNSFailureAt = time.Time{}
 		m.lastDNSFullRecoveryAt = time.Time{}
+		C.ArmConnectivityStatsSettlingWindow(C.RouteSettlingStatsGrace)
 		report = m.fullRecovery(now, request, false)
 	case KindEscalated:
 		report = m.fullRecovery(now, request, true)
