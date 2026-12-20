@@ -1,6 +1,7 @@
 package cachefile
 
 import (
+	"bytes"
 	"sort"
 	"time"
 
@@ -86,11 +87,24 @@ func (c *CacheFile) SetStorage(key string, data []byte) {
 			Data StorageData
 		}
 
-		entries := make(map[string]StorageData)
+		c := bucket.Cursor()
+		rawUsedSize := 0
+		otherCount := 0
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			if bytes.Equal(k, keyBytes) {
+				continue
+			}
+			rawUsedSize += len(v)
+			otherCount++
+		}
+		if rawUsedSize+len(data) <= storageSizeLimit && otherCount < maxStorageEntries {
+			return bucket.Put(keyBytes, payload)
+		}
+
+		entries := make(map[string]StorageData, otherCount+1)
 		usedSize := 0
 		entryCount := 0
 		corruptedKeys := make([][]byte, 0)
-		c := bucket.Cursor()
 		for k, v := c.First(); k != nil; k, v = c.Next() {
 			storage, err := decodeStorageData(v)
 			if err != nil {
@@ -109,6 +123,9 @@ func (c *CacheFile) SetStorage(key string, data []byte) {
 			if err := bucket.Delete(k); err != nil {
 				return err
 			}
+		}
+		if usedSize+len(data) <= storageSizeLimit && entryCount < maxStorageEntries {
+			return bucket.Put(keyBytes, payload)
 		}
 
 		evictionQueue := make([]storageEntry, 0, len(entries))

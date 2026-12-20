@@ -145,14 +145,59 @@ func desktopClampTimestamp(ts, nowUnix int64) int64 {
 	return ts
 }
 
-func desktopPruneDays(days map[string]desktopDayCounts, now time.Time) {
+func isValidDesktopDayKey(key string) bool {
+	if len(key) != 10 || key[4] != '-' || key[7] != '-' {
+		return false
+	}
+	year, ok := parseFixedDigits(key[0:4])
+	if !ok {
+		return false
+	}
+	month, ok := parseFixedDigits(key[5:7])
+	if !ok || month < 1 || month > 12 {
+		return false
+	}
+	day, ok := parseFixedDigits(key[8:10])
+	if !ok || day < 1 {
+		return false
+	}
+	return day <= daysInMonth(year, month)
+}
+
+func parseFixedDigits(s string) (int, bool) {
+	v := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int(c-'0')
+	}
+	return v, true
+}
+
+func daysInMonth(year, month int) int {
+	switch month {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+			return 29
+		}
+		return 28
+	default:
+		return 0
+	}
+}
+
+func desktopPruneDays(days map[string]desktopDayCounts, cutoff, maxDay string) {
 	if len(days) == 0 {
 		return
 	}
-	cutoff := desktopCutoffDayKey(now)
-	maxDay := desktopMaxAllowedDayKey(now)
 	for key, counts := range days {
-		if _, err := time.Parse("2006-01-02", key); err != nil || key < cutoff || key > maxDay {
+		if !isValidDesktopDayKey(key) || key < cutoff || key > maxDay {
 			delete(days, key)
 			continue
 		}
@@ -180,11 +225,13 @@ func desktopPruneExpiredEntries(now time.Time) {
 		return
 	}
 	nowUnix := now.Unix()
+	cutoff := desktopCutoffDayKey(now)
+	maxDay := desktopMaxAllowedDayKey(now)
 	for name, entry := range desktopStatsCache {
 		if entry.Days == nil {
 			entry.Days = make(map[string]desktopDayCounts)
 		} else {
-			desktopPruneDays(entry.Days, now)
+			desktopPruneDays(entry.Days, cutoff, maxDay)
 		}
 		entry.ThroughputUpdatedAt = desktopClampTimestamp(entry.ThroughputUpdatedAt, nowUnix)
 		if entry.ThroughputUpdatedAt <= 0 || entry.ThroughputKbps <= 0 || entry.ThroughputSamples <= 0 ||
@@ -493,7 +540,6 @@ func persistDesktopStatsBatch(samples []desktopStatsSample) {
 		if !appliedAny {
 			return
 		}
-		desktopPruneExpiredEntries(now)
 		desktopPersistStats()
 	}) {
 		log.Warnln("[connectivity-stats] dropped %d sample(s) due to disk lock failure", len(samples))

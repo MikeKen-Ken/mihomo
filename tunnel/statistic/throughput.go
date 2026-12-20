@@ -2,6 +2,7 @@ package statistic
 
 import (
 	"sync"
+	syncatomic "sync/atomic"
 
 	"github.com/metacubex/mihomo/common/atomic"
 	C "github.com/metacubex/mihomo/constant"
@@ -18,23 +19,25 @@ var (
 	throughputObserverMu sync.RWMutex
 	throughputObserverFn func(proxyName string, kbps int64)
 
-	trafficHealthyObserverMu sync.RWMutex
-	trafficHealthyObserverFn func()
+	trafficHealthyObserverPtr syncatomic.Pointer[func()]
 )
 
 // SetTrafficHealthyObserver registers a non-blocking callback invoked when any
 // non-REJECT connection (including DIRECT and Selector) receives downstream bytes.
 func SetTrafficHealthyObserver(fn func()) {
-	trafficHealthyObserverMu.Lock()
-	trafficHealthyObserverFn = fn
-	trafficHealthyObserverMu.Unlock()
+	if fn == nil {
+		trafficHealthyObserverPtr.Store(nil)
+		return
+	}
+	trafficHealthyObserverPtr.Store(&fn)
 }
 
 func getTrafficHealthyObserver() func() {
-	trafficHealthyObserverMu.RLock()
-	fn := trafficHealthyObserverFn
-	trafficHealthyObserverMu.RUnlock()
-	return fn
+	p := trafficHealthyObserverPtr.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
 }
 
 // SetThroughputObserver registers a non-blocking callback invoked when a proxy

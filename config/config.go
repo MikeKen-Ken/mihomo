@@ -1453,10 +1453,15 @@ func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], rulePro
 				subkeys := strings.Split(k, ":")
 				subkeys = subkeys[1:]
 				subkeys = strings.Split(subkeys[0], ",")
+				matchers := make([]C.DomainMatcher, 0, len(subkeys))
 				for _, subkey := range subkeys {
-					newKey := "rule-set:" + subkey
-					policy = append(policy, dns.Policy{Domain: newKey, NameServers: nameservers})
+					matcher, err := parseDomainRuleSet(subkey, "dns.nameserver-policy", ruleProviders)
+					if err != nil {
+						return nil, err
+					}
+					matchers = append(matchers, matcher)
 				}
+				policy = append(policy, dns.Policy{Matcher: dns.MultiDomainMatcher(matchers), NameServers: nameservers})
 			} else {
 				subkeys := strings.Split(k, ",")
 				for _, subkey := range subkeys {
@@ -1475,6 +1480,9 @@ func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], rulePro
 	}
 
 	for idx, p := range policy {
+		if p.Matcher != nil {
+			continue
+		}
 		domain, nameservers := p.Domain, p.NameServers
 
 		if strings.HasPrefix(domain, "rule-set:") {

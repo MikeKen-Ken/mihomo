@@ -545,7 +545,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		resolved = true
 	}
 
+	var ruleSetCache C.RuleSetMatchCache
 	helper := C.RuleMatchHelper{
+		RuleSetCache: &ruleSetCache,
 		ResolveIP: func() {
 			if !resolved && metadata.Host != "" && !metadata.Resolved() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
@@ -555,7 +557,10 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 					log.Debugln("[DNS] Failed to resolve %s: %s", metadata.Host, err.Error())
 				} else {
 					log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
-					metadata.DstIP = ip
+					if metadata.DstIP != ip {
+						metadata.DstIP = ip
+						ruleSetCache.BumpMetaGen()
+					}
 				}
 				resolved = true
 			}
@@ -563,6 +568,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		FindProcess: func() {
 			if attemptProcessLookup {
 				attemptProcessLookup = false
+				prevProcess, prevPath, prevUid := metadata.Process, metadata.ProcessPath, metadata.Uid
 				if !features.CMFA {
 					// normal check for process
 					uid, path, err := process.FindProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
@@ -585,6 +591,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 					} else {
 						metadata.Process = pkg
 					}
+				}
+				if metadata.Process != prevProcess || metadata.ProcessPath != prevPath || metadata.Uid != prevUid {
+					ruleSetCache.BumpMetaGen()
 				}
 			}
 		},
@@ -951,6 +960,8 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
 const (
 	rejectLogCooldown       = 60 * time.Second
 	rejectLogStateRetention = 10 * time.Minute
+	rejectLogSweepInterval  = 30 * time.Second
+	rejectLogMaxEntries     = 2048
 )
 
 type rejectLogKey struct {
@@ -965,9 +976,10 @@ type rejectLogEntry struct {
 }
 
 type rejectLogLimiter struct {
-	mu    sync.Mutex
-	state map[rejectLogKey]rejectLogEntry
-	nowFn func() time.Time
+	mu        sync.Mutex
+	state     map[rejectLogKey]rejectLogEntry
+	lastSweep time.Time
+	nowFn     func() time.Time
 }
 
 var defaultRejectLogLimiter = rejectLogLimiter{
@@ -981,12 +993,29 @@ func (l *rejectLogLimiter) now() time.Time {
 	return time.Now()
 }
 
+func upperNetworkName(netWork C.NetWork) string {
+	switch netWork {
+	case C.TCP:
+		return "TCP"
+	case C.UDP:
+		return "UDP"
+	default:
+		return strings.ToUpper(netWork.String())
+	}
+}
+
 func isRejectChain(chains C.Chain) bool {
 	if len(chains) == 0 {
 		return false
 	}
-	last := strings.ToUpper(chains[0])
-	return last == "REJECT" || last == "REJECT-DROP"
+	switch chains[0] {
+	case "REJECT", "REJECT-DROP":
+		return true
+	case "DIRECT", "PASS", "COMPATIBLE":
+		return false
+	default:
+		return strings.EqualFold(chains[0], "REJECT") || strings.EqualFold(chains[0], "REJECT-DROP")
+	}
 }
 
 func (l *rejectLogLimiter) allow(metadata *C.Metadata, chains C.Chain) (emitInfo bool, suppressed int) {
@@ -998,7 +1027,7 @@ func (l *rejectLogLimiter) allow(metadata *C.Metadata, chains C.Chain) (emitInfo
 		host = metadata.RemoteAddress()
 	}
 	key := rejectLogKey{
-		network: strings.ToUpper(metadata.NetWork.String()),
+		network: upperNetworkName(metadata.NetWork),
 		process: metadata.Process,
 		host:    host,
 	}
@@ -1006,25 +1035,40 @@ func (l *rejectLogLimiter) allow(metadata *C.Metadata, chains C.Chain) (emitInfo
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for k, v := range l.state {
-		if now.Sub(v.lastAt) > rejectLogStateRetention {
-			delete(l.state, k)
+	if l.lastSweep.IsZero() {
+		l.lastSweep = now
+	} else if now.Sub(l.lastSweep) >= rejectLogSweepInterval {
+		for k, v := range l.state {
+			if now.Sub(v.lastAt) > rejectLogStateRetention {
+				delete(l.state, k)
+			}
 		}
+		l.lastSweep = now
 	}
 	entry, ok := l.state[key]
-	if ok && now.Sub(entry.lastAt) < rejectLogCooldown {
-		entry.suppressed++
-		l.state[key] = entry
+	if ok {
+		if now.Sub(entry.lastAt) < rejectLogCooldown {
+			entry.suppressed++
+			l.state[key] = entry
+			return false, 0
+		}
+		suppressed = entry.suppressed
+		l.state[key] = rejectLogEntry{lastAt: now, suppressed: 0}
+		return true, suppressed
+	}
+	if len(l.state) >= rejectLogMaxEntries {
 		return false, 0
 	}
-	suppressed = entry.suppressed
 	l.state[key] = rejectLogEntry{lastAt: now, suppressed: 0}
-	return true, suppressed
+	return true, 0
 }
 
 func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 	chains := remoteConn.Chains()
 	emitInfo, suppressed := defaultRejectLogLimiter.allow(metadata, chains)
+	if !emitInfo && !log.DebugEnabled() {
+		return
+	}
 	suffix := ""
 	if suppressed > 0 {
 		suffix = fmt.Sprintf(" (suppressed %d similar REJECT logs)", suppressed)
@@ -1043,18 +1087,19 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 	}
 	// 非 CMFA：连接日志统一为「源 --> 目的 --> …」链式箭头，便于客户端解析（与 CMFA 分支风格一致）
 	currentMode := Mode()
+	netName := upperNetworkName(metadata.NetWork)
 	switch {
 	case metadata.SpecialProxy != "":
-		logConn("[%s] %s --> %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), chains.String())
+		logConn("[%s] %s --> %s --> %s", netName, metadata.SourceDetail(), metadata.RemoteAddress(), chains.String())
 	case rule != nil:
 		ruleInfo := formatRuleInfo(rule, metadata)
-		logConn("[%s] %s --> %s --> %s --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), ruleInfo, chains.String())
+		logConn("[%s] %s --> %s --> %s --> %s", netName, metadata.SourceDetail(), metadata.RemoteAddress(), ruleInfo, chains.String())
 	case currentMode == Global:
-		logConn("[%s] %s --> %s --> GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+		logConn("[%s] %s --> %s --> GLOBAL", netName, metadata.SourceDetail(), metadata.RemoteAddress())
 	case currentMode == Direct:
-		logConn("[%s] %s --> %s --> DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+		logConn("[%s] %s --> %s --> DIRECT", netName, metadata.SourceDetail(), metadata.RemoteAddress())
 	default:
-		logConn("[%s] %s --> %s --> no rule matched --> %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), chains.String())
+		logConn("[%s] %s --> %s --> no rule matched --> %s", netName, metadata.SourceDetail(), metadata.RemoteAddress(), chains.String())
 	}
 }
 

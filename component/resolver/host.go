@@ -30,24 +30,26 @@ func NewHosts(hosts *trie.DomainTrie[HostValue]) Hosts {
 
 // Return the search result and whether to match the parameter `isDomain`
 func (h *Hosts) Search(domain string, isDomain bool) (*HostValue, bool) {
-	if value := h.DomainTrie.Search(domain); value != nil {
-		hostValue := value.Data()
-		for {
-			if isDomain && hostValue.IsDomain {
-				return &hostValue, true
-			} else {
-				if node := h.DomainTrie.Search(hostValue.Domain); node != nil {
-					hostValue = node.Data()
+	if h != nil && h.DomainTrie != nil && !h.DomainTrie.IsEmpty() {
+		if value := h.DomainTrie.Search(domain); value != nil {
+			hostValue := value.Data()
+			for {
+				if isDomain && hostValue.IsDomain {
+					return &hostValue, true
 				} else {
-					break
+					if node := h.DomainTrie.Search(hostValue.Domain); node != nil {
+						hostValue = node.Data()
+					} else {
+						break
+					}
 				}
 			}
-		}
-		if isDomain == hostValue.IsDomain {
-			return &hostValue, true
-		}
+			if isDomain == hostValue.IsDomain {
+				return &hostValue, true
+			}
 
-		return &hostValue, false
+			return &hostValue, false
+		}
 	}
 
 	if !isDomain && !DisableSystemHosts && UseSystemHosts {

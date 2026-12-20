@@ -40,6 +40,13 @@ func (i *ipcidrStrategy) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (
 	return false, ""
 }
 
+func (i *ipcidrStrategy) MatchIp(ip netip.Addr) bool {
+	if i.cidrSet == nil {
+		return false
+	}
+	return i.cidrSet.IsContain(ip)
+}
+
 func (i *ipcidrStrategy) Count() int {
 	return i.count
 }

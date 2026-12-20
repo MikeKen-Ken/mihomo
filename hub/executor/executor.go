@@ -35,6 +35,7 @@ import (
 	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/listener"
@@ -512,8 +513,17 @@ func loadProvider[T P.Provider](providers map[string]T) {
 		}
 	}
 
+	limit := concurrentCount
+	if features.CMFA {
+		if limit > 4 {
+			limit = 4
+		}
+	} else if limit > 8 {
+		limit = 8
+	}
+
 	wg := sync.WaitGroup{}
-	ch := make(chan struct{}, concurrentCount)
+	ch := make(chan struct{}, limit)
 	for _, pv := range providers {
 		pv := pv
 		wg.Add(1)

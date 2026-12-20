@@ -5,7 +5,9 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -15,6 +17,18 @@ const (
 	procpidpathinfo     = 0xb
 	procpidpathinfosize = 1024
 	proccallnumpidinfo  = 0x2
+	darwinPidPathTTL    = 5 * time.Second
+	darwinPidPathCap    = 512
+)
+
+type darwinPidPathEntry struct {
+	path string
+	exp  int64
+}
+
+var (
+	darwinPidPathMu    sync.RWMutex
+	darwinPidPathCache = make(map[uint32]darwinPidPathEntry)
 )
 
 var structSize = func() int {
@@ -58,7 +72,10 @@ func findProcessName(network string, ip netip.Addr, port int) (uint32, string, e
 		itemSize += 208
 	}
 
-	var fallbackUDPProcess string
+	var (
+		fallbackUDPPid uint32
+		hasFallbackUDP bool
+	)
 	// skip the first xinpgen(24 bytes) block
 	for i := 24; i+itemSize <= len(buf); i += itemSize {
 		// offset of xinpcb_n and xsocket_n
@@ -96,22 +113,34 @@ func findProcessName(network string, ip netip.Addr, port int) (uint32, string, e
 			return 0, pp, err
 		}
 
-		// udp packet connection may be not equal with srcIP
+		// udp packet connection may be not equal with srcIP; resolve path once after loop
 		if network == UDP && srcIP.IsUnspecified() && isIPv4 == srcIsIPv4 {
-			fallbackUDPProcess, _ = getExecPathFromPID(readNativeUint32(buf[so+68 : so+72]))
+			fallbackUDPPid = readNativeUint32(buf[so+68 : so+72])
+			hasFallbackUDP = true
 		}
 	}
 
-	if network == UDP && fallbackUDPProcess != "" {
-		return 0, fallbackUDPProcess, nil
+	if network == UDP && hasFallbackUDP {
+		if pp, err := getExecPathFromPID(fallbackUDPPid); err == nil && pp != "" {
+			return 0, pp, nil
+		}
 	}
 
 	return 0, "", ErrNotFound
 }
 
 func getExecPathFromPID(pid uint32) (string, error) {
+	now := time.Now().UnixNano()
+	darwinPidPathMu.RLock()
+	entry, ok := darwinPidPathCache[pid]
+	darwinPidPathMu.RUnlock()
+	if ok && entry.exp > now {
+		return entry.path, nil
+	}
+
 	path, err := getExecPathFromProcInfo(pid)
 	if err == nil && path != "" {
+		cacheDarwinPidPath(pid, path, now+int64(darwinPidPathTTL))
 		return path, nil
 	}
 
@@ -120,10 +149,28 @@ func getExecPathFromPID(pid uint32) (string, error) {
 	// self-updater). KERN_PROCARGS2 still holds the path the process was
 	// started with, so use it as a fallback.
 	if fallback, ferr := getExecPathFromProcArgs(pid); ferr == nil && fallback != "" {
+		cacheDarwinPidPath(pid, fallback, now+int64(darwinPidPathTTL))
 		return fallback, nil
 	}
 
 	return path, err
+}
+
+func cacheDarwinPidPath(pid uint32, path string, exp int64) {
+	darwinPidPathMu.Lock()
+	if len(darwinPidPathCache) >= darwinPidPathCap {
+		now := time.Now().UnixNano()
+		for k, v := range darwinPidPathCache {
+			if v.exp <= now {
+				delete(darwinPidPathCache, k)
+			}
+		}
+		if len(darwinPidPathCache) >= darwinPidPathCap {
+			clear(darwinPidPathCache)
+		}
+	}
+	darwinPidPathCache[pid] = darwinPidPathEntry{path: path, exp: exp}
+	darwinPidPathMu.Unlock()
 }
 
 func getExecPathFromProcInfo(pid uint32) (string, error) {

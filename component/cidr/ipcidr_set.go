@@ -3,6 +3,7 @@ package cidr
 import (
 	"fmt"
 	"net/netip"
+	"sort"
 	"unsafe"
 
 	"go4.org/netipx"
@@ -48,20 +49,24 @@ func (set *IpCidrSet) IsContain(ip netip.Addr) bool {
 
 // IsContainWithPrefix checks if the IP is contained in the set and returns the matching prefix.
 func (set *IpCidrSet) IsContainWithPrefix(ip netip.Addr) (bool, netip.Prefix) {
-	ip = ip.WithZone("")
-	ipSet := set.ToIPSet()
-	if !ipSet.Contains(ip) {
+	if set == nil || len(set.rr) == 0 {
 		return false, netip.Prefix{}
 	}
-	// Find the matching range and return its prefix
-	for _, r := range set.rr {
-		if r.Contains(ip) {
-			// Return the first matching prefix from this range
-			for _, prefix := range r.Prefixes() {
-				if prefix.Contains(ip) {
-					return true, prefix
-				}
-			}
+	ip = ip.WithZone("")
+	rr := set.rr
+	idx := sort.Search(len(rr), func(i int) bool {
+		return rr[i].To().Compare(ip) >= 0
+	})
+	if idx >= len(rr) || !rr[idx].Contains(ip) {
+		return false, netip.Prefix{}
+	}
+	if p, ok := rr[idx].Prefix(); ok {
+		return true, p
+	}
+	// Fallback for merged ranges spanning multiple CIDR prefixes.
+	for _, prefix := range rr[idx].Prefixes() {
+		if prefix.Contains(ip) {
+			return true, prefix
 		}
 	}
 	return true, netip.Prefix{}

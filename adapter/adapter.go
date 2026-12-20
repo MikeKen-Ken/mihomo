@@ -285,11 +285,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		defer cancel()
 	}
 	var satisfied bool
-	uid := utils.NewUUIDV4().String()
-	if src := C.HealthCheckSourceName(ctx); src != "" {
-		log.Debugln("[%s] Health check in progress, proxy: %s, URL: %s, id: {%s}", src, p.Name(), url, uid)
-	} else {
-		log.Debugln("Health check in progress, proxy: %s, URL: %s, id: {%s}", p.Name(), url, uid)
+	var uid string
+	if log.DebugEnabled() {
+		uid = utils.NewUUIDV4().String()
+		if src := C.HealthCheckSourceName(ctx); src != "" {
+			log.Debugln("[%s] Health check in progress, proxy: %s, URL: %s, id: {%s}", src, p.Name(), url, uid)
+		} else {
+			log.Debugln("Health check in progress, proxy: %s, URL: %s, id: {%s}", p.Name(), url, uid)
+		}
 	}
 
 	defer func() {
@@ -332,10 +335,15 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			state.history.Pop()
 		}
 
-		if src := C.HealthCheckSourceName(ctx); src != "" {
-			log.Debugln("[%s] Health check completed, proxy: %s, URL: %s, alive: %t, delay: %d ms uid: {%s}", src, p.Name(), url, alive, p.LastDelayForTestUrl(url), uid)
-		} else {
-			log.Debugln("Health check completed, proxy: %s, URL: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, alive, p.LastDelayForTestUrl(url), uid)
+		if log.DebugEnabled() {
+			if uid == "" {
+				uid = utils.NewUUIDV4().String()
+			}
+			if src := C.HealthCheckSourceName(ctx); src != "" {
+				log.Debugln("[%s] Health check completed, proxy: %s, URL: %s, alive: %t, delay: %d ms uid: {%s}", src, p.Name(), url, alive, p.LastDelayForTestUrl(url), uid)
+			} else {
+				log.Debugln("Health check completed, proxy: %s, URL: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, alive, p.LastDelayForTestUrl(url), uid)
+			}
 		}
 
 		delayVal := int(t)

@@ -35,6 +35,13 @@ func (d *domainStrategy) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (
 	return false, ""
 }
 
+func (d *domainStrategy) MatchDomain(domain string) bool {
+	if d.domainSet == nil {
+		return false
+	}
+	return d.domainSet.Has(domain)
+}
+
 func (d *domainStrategy) Count() int {
 	return d.count
 }

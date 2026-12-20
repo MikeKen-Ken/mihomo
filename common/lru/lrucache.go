@@ -141,6 +141,14 @@ func (c *LruCache[K, V]) Exist(key K) bool {
 	return ok
 }
 
+// Len returns the current number of entries in the cache.
+func (c *LruCache[K, V]) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return len(c.cache)
+}
+
 // Set stores any representation of a response for a given key.
 func (c *LruCache[K, V]) Set(key K, value V) {
 	c.mu.Lock()

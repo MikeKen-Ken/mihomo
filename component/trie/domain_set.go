@@ -76,13 +76,17 @@ func (t *DomainTrie[T]) NewDomainSet() *DomainSet {
 
 // Has query for a key and return whether it presents in the DomainSet.
 func (ss *DomainSet) Has(key string) bool {
-	matched, _ := ss.HasWithMatch(key)
+	matched, _ := ss.match(key, false)
 	return matched
 }
 
 // HasWithMatch query for a key and return whether it presents in the DomainSet,
 // along with the matched rule pattern (e.g., "+.example.com" or "example.com").
 func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
+	return ss.match(key, true)
+}
+
+func (ss *DomainSet) match(key string, needRule bool) (bool, string) {
 	if ss == nil {
 		return false, ""
 	}
@@ -141,6 +145,9 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 					}
 					if j == n {
 						if getBit(ss.leaves, nextNodeId) != 0 {
+							if !needRule {
+								return true, ""
+							}
 							// matched by wildcard, return the suffix pattern (strip leading dot to avoid "+..")
 							suffix := originalKey[len(originalKey)-(cursor.index):]
 							if len(suffix) > 0 && suffix[0] == '.' {
@@ -164,6 +171,9 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 			}
 			// handle wildcard for domain
 			if ss.labels[bmIdx-nodeId] == complexWildcardByte {
+				if !needRule {
+					return true, ""
+				}
 				// matched by complex wildcard (+), return the suffix pattern (strip leading dot to avoid "+..")
 				suffix := originalKey[len(originalKey)-i:]
 				if len(suffix) > 0 && suffix[0] == '.' {
@@ -182,6 +192,9 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 		nodeId = bmIdx - nodeId + 1 // countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
 		if i == n-1 {
 			if getBit(ss.leaves, nodeId) != 0 {
+				if !needRule {
+					return true, ""
+				}
 				return true, originalKey
 			}
 			if len(stack) == 0 {
@@ -195,6 +208,9 @@ func (ss *DomainSet) HasWithMatch(key string) (bool, string) {
 
 	if getBit(ss.leaves, nodeId) != 0 {
 		// exact match
+		if !needRule {
+			return true, ""
+		}
 		return true, originalKey
 	}
 	return false, ""

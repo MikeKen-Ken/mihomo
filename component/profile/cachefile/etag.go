@@ -26,7 +26,7 @@ func (c *CacheFile) SetETagWithHash(url string, etagWithHash EtagWithHash) {
 		return // maybe panic is better
 	}
 
-	err = c.DB.Batch(func(t *bbolt.Tx) error {
+	err = c.DB.Update(func(t *bbolt.Tx) error {
 		bucket, err := t.CreateBucketIfNotExists(bucketETag)
 		if err != nil {
 			return err

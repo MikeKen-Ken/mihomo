@@ -217,10 +217,14 @@ type Metadata struct {
 	// e.g., "DOMAIN-SUFFIX,example.com" when matched by a domain rule inside a rule-set
 	RuleDetail string `json:"-"`
 
-	ruleHostRaw   string
-	ruleHostLower string
-	hostRaw       string
-	hostLower     string
+	ruleHostRaw      string
+	ruleHostLower    string
+	hostRaw          string
+	hostLower        string
+	processRaw       string
+	processLower     string
+	processPathRaw   string
+	processPathLower string
 }
 
 func (m *Metadata) RemoteAddress() string {
@@ -292,6 +296,18 @@ func (m *Metadata) RuleHostLower() string {
 // it is not safe for concurrent cross-goroutine mutation/reads on the same Metadata.
 func (m *Metadata) HostLower() string {
 	return cachedLower(m.Host, &m.hostRaw, &m.hostLower)
+}
+
+// ProcessLower returns the lower-cased Process with per-Metadata caching.
+// Callers must only invoke it from a single goroutine during rule evaluation.
+func (m *Metadata) ProcessLower() string {
+	return cachedLower(m.Process, &m.processRaw, &m.processLower)
+}
+
+// ProcessPathLower returns the lower-cased ProcessPath with per-Metadata caching.
+// Callers must only invoke it from a single goroutine during rule evaluation.
+func (m *Metadata) ProcessPathLower() string {
+	return cachedLower(m.ProcessPath, &m.processPathRaw, &m.processPathLower)
 }
 
 func cachedLower(raw string, cacheRaw, cacheLower *string) string {

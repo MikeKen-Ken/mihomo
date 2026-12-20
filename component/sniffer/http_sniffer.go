@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"net"
-	"strings"
+	"net/netip"
 
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
@@ -59,17 +58,69 @@ func (http *HTTPSniffer) SupportNetwork() C.NetWork {
 }
 
 func (http *HTTPSniffer) SniffData(bytes []byte) (string, error) {
-	domain, err := SniffHTTP(bytes)
-	if err == nil {
-		return *domain, nil
-	} else {
-		return "", err
+	return sniffHTTPDomain(bytes)
+}
+
+func equalFoldASCII(b []byte, lower string) bool {
+	if len(b) < len(lower) {
+		return false
 	}
+	for i := 0; i < len(lower); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func trimASCIISpace(b []byte) []byte {
+	start := 0
+	for start < len(b) {
+		c := b[start]
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			break
+		}
+		start++
+	}
+	end := len(b)
+	for end > start {
+		c := b[end-1]
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			break
+		}
+		end--
+	}
+	return b[start:end]
+}
+
+func lowerASCIIBytesToString(b []byte) string {
+	hasUpper := false
+	for _, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		return string(b)
+	}
+	out := make([]byte, len(b))
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		out[i] = c
+	}
+	return string(out)
 }
 
 func beginWithHTTPMethod(b []byte) error {
 	for _, m := range &methods {
-		if len(b) >= len(m) && strings.EqualFold(string(b[:len(m)]), m) {
+		if len(b) >= len(m) && equalFoldASCII(b, m) {
 			return nil
 		}
 
@@ -80,57 +131,85 @@ func beginWithHTTPMethod(b []byte) error {
 	return errNotHTTPMethod
 }
 
-func SniffHTTP(b []byte) (*string, error) {
+func sniffHTTPDomain(b []byte) (string, error) {
 	if err := beginWithHTTPMethod(b); err != nil {
-		return nil, err
+		return "", err
 	}
 
-	_ = &HTTPSniffer{
-		version: HTTP1,
+	nl := bytes.IndexByte(b, '\n')
+	if nl < 0 {
+		return "", ErrNoClue
 	}
-
-	headers := bytes.Split(b, []byte{'\n'})
-	for i := 1; i < len(headers); i++ {
-		header := headers[i]
-		if len(header) == 0 {
+	rest := b[nl+1:]
+	for len(rest) > 0 {
+		nextNL := bytes.IndexByte(rest, '\n')
+		var line []byte
+		if nextNL >= 0 {
+			line = rest[:nextNL]
+			rest = rest[nextNL+1:]
+		} else {
+			line = rest
+			rest = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
 			break
 		}
-		parts := bytes.SplitN(header, []byte{':'}, 2)
-		if len(parts) != 2 {
+		colon := bytes.IndexByte(line, ':')
+		if colon != 4 || !equalFoldASCII(line[:4], "host") {
 			continue
 		}
-		key := strings.ToLower(string(parts[0]))
-		if key == "host" {
-			rawHost := strings.ToLower(string(bytes.TrimSpace(parts[1])))
-			host, _, err := net.SplitHostPort(rawHost)
-			if err != nil {
-				if addrError, ok := err.(*net.AddrError); ok && strings.Contains(addrError.Err, "missing port") {
-					return parseHost(rawHost)
-				} else {
-					return nil, err
-				}
-			}
-
-			if net.ParseIP(host) != nil {
-				return nil, fmt.Errorf("host is ip")
-			}
-
-			return &host, nil
-		}
+		return parseHTTPHostBytes(trimASCIISpace(line[5:]))
 	}
-	return nil, ErrNoClue
+	return "", ErrNoClue
 }
 
-func parseHost(host string) (*string, error) {
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		if net.ParseIP(host[1:len(host)-1]) != nil {
-			return nil, fmt.Errorf("host is ip")
+func parseHTTPHostBytes(rawHost []byte) (string, error) {
+	if len(rawHost) == 0 {
+		return "", ErrNoClue
+	}
+
+	var hostBytes []byte
+	if rawHost[0] == '[' {
+		end := bytes.IndexByte(rawHost, ']')
+		if end < 0 {
+			return "", fmt.Errorf("missing ']' in address")
+		}
+		hostBytes = rawHost[1:end]
+		if end+1 < len(rawHost) && rawHost[end+1] != ':' {
+			return "", fmt.Errorf("invalid host header")
+		}
+	} else {
+		firstColon := bytes.IndexByte(rawHost, ':')
+		if firstColon >= 0 {
+			if bytes.IndexByte(rawHost[firstColon+1:], ':') >= 0 {
+				if _, err := netip.ParseAddr(string(rawHost)); err == nil {
+					return "", fmt.Errorf("host is ip")
+				}
+				return "", fmt.Errorf("too many colons in address")
+			}
+			hostBytes = rawHost[:firstColon]
+		} else {
+			hostBytes = rawHost
 		}
 	}
 
-	if net.ParseIP(host) != nil {
-		return nil, fmt.Errorf("host is ip")
+	if len(hostBytes) == 0 {
+		return "", ErrNoClue
 	}
+	host := lowerASCIIBytesToString(hostBytes)
+	if _, err := netip.ParseAddr(host); err == nil {
+		return "", fmt.Errorf("host is ip")
+	}
+	return host, nil
+}
 
+func SniffHTTP(b []byte) (*string, error) {
+	host, err := sniffHTTPDomain(b)
+	if err != nil {
+		return nil, err
+	}
 	return &host, nil
 }

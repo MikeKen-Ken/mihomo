@@ -191,14 +191,24 @@ func (q *quicPacketSender) readQuicData(b []byte) error {
 	if err != nil || connIdLen == 0 {
 		return errNotQuic
 	}
-	destConnID := make([]byte, int(connIdLen))
-	if _, err := io.ReadFull(buffer, destConnID); err != nil {
-		return errNotQuic
-	}
 
 	packetType := (typeByte & 0x30) >> 4
 	if packetType != quicPacketTypeInitial {
-		return nil
+		if packetType == quicPacketType0RTT {
+			return nil
+		}
+		return errNotQuicInitial
+	}
+
+	var destConnIDBuf [20]byte
+	var destConnID []byte
+	if int(connIdLen) <= len(destConnIDBuf) {
+		destConnID = destConnIDBuf[:connIdLen]
+	} else {
+		destConnID = make([]byte, int(connIdLen))
+	}
+	if _, err := io.ReadFull(buffer, destConnID); err != nil {
+		return errNotQuic
 	}
 
 	if l, err := buffer.ReadByte(); err != nil {
@@ -302,15 +312,15 @@ func (q *quicPacketSender) readQuicData(b []byte) error {
 
 	buffer = buf.As(decrypted)
 
-	for i := 0; !buffer.IsEmpty(); i++ {
-		q.lock.RLock()
-		if q.closed {
-			q.lock.RUnlock()
-			// close() was called, just return
-			return nil
-		}
-		q.lock.RUnlock()
+	q.lock.RLock()
+	closed := q.closed
+	q.lock.RUnlock()
+	if closed {
+		// close() was called, just return
+		return nil
+	}
 
+	for i := 0; !buffer.IsEmpty(); i++ {
 		frameType := byte(0x0) // Default to PADDING frame
 		for frameType == 0x0 && !buffer.IsEmpty() {
 			frameType, _ = buffer.ReadByte()

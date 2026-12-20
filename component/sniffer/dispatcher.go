@@ -44,28 +44,34 @@ type Dispatcher struct {
 }
 
 func (sd *Dispatcher) shouldOverride(metadata *C.Metadata) bool {
-	if !resolver.IsFakeIP(metadata.DstIP) {
+	override, _, _ := sd.shouldOverrideWith(metadata, resolver.IsFakeIP(metadata.DstIP))
+	return override
+}
+
+func (sd *Dispatcher) shouldOverrideWith(metadata *C.Metadata, isFakeIP bool) (override bool, forceChecked bool, forceSniff bool) {
+	if !isFakeIP {
 		for _, matcher := range sd.skipDstAddress {
 			if matcher.MatchIp(metadata.DstIP) {
-				return false
+				return false, false, false
 			}
 		}
 	}
 	for _, matcher := range sd.skipSrcAddress {
 		if matcher.MatchIp(metadata.SrcIP) {
-			return false
+			return false, false, false
 		}
 	}
-	if resolver.IsFakeIP(metadata.DstIP) && metadata.Host == "" {
-		return true
+	if isFakeIP && metadata.Host == "" {
+		return true, false, false
 	}
 	if metadata.Host == "" && sd.parsePureIp {
-		return true
+		return true, false, false
 	}
 	if metadata.DNSMode == C.DNSMapping && sd.forceDnsMapping {
-		return true
+		return true, false, false
 	}
-	return sd.forceSniff(metadata)
+	forceSniff = sd.forceSniff(metadata)
+	return forceSniff, true, forceSniff
 }
 
 func (sd *Dispatcher) forceSniff(metadata *C.Metadata) bool {
@@ -120,54 +126,59 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
 
 // TCPSniff returns true if the connection is sniffed to have a domain
 func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool {
-	if sd.shouldOverride(metadata) {
-		inWhitelist := false
-		for _, entry := range sd.sniffers {
-			s := entry.sniffer
-			if s.SupportNetwork() == C.TCP || s.SupportNetwork() == C.ALLNet {
-				if s.SupportPort(metadata.DstPort) {
-					inWhitelist = true
-					break
-				}
-			}
-		}
-
-		if !inWhitelist {
-			return false
-		}
-		forceSniffer := sd.forceSniff(metadata)
-
-		dst := metadata.AddrPort()
-		useSkipList := !forceSniffer && dst.Addr().IsValid() && !resolver.IsFakeIP(dst.Addr())
-		if useSkipList {
-			if count, ok := sd.skipList.Get(dst); ok && count > 5 {
-				log.Debugln("[嗅探] 因多次失败跳过嗅探[%s]", dst)
-				return false
-			}
-		}
-
-		host, overrideDest, err := sd.sniffDomain(conn, metadata)
-		if err != nil {
-			if useSkipList && shouldCacheSniffFailure(conn, err) {
-				sd.cacheSniffFailed(metadata)
-			}
-			log.Debugln("[嗅探] 全部嗅探失败，从 [%s:%d] 到 [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
-			return false
-		}
-
-		if !sd.domainCanReplace(host) {
-			log.Debugln("[嗅探] 跳过 SNI[%s]", host)
-			return false
-		}
-
-		if dst.Addr().IsValid() {
-			sd.skipList.Delete(dst)
-		}
-
-		replaceDomain(metadata, host, overrideDest)
-		return true
+	isFakeIP := resolver.IsFakeIP(metadata.DstIP)
+	override, forceChecked, forceSniffer := sd.shouldOverrideWith(metadata, isFakeIP)
+	if !override {
+		return false
 	}
-	return false
+
+	inWhitelist := false
+	for _, entry := range sd.sniffers {
+		s := entry.sniffer
+		if s.SupportNetwork() == C.TCP || s.SupportNetwork() == C.ALLNet {
+			if s.SupportPort(metadata.DstPort) {
+				inWhitelist = true
+				break
+			}
+		}
+	}
+
+	if !inWhitelist {
+		return false
+	}
+
+	dst := metadata.AddrPort()
+	if !isFakeIP && dst.Addr().IsValid() && !forceChecked {
+		forceSniffer = sd.forceSniff(metadata)
+	}
+	useSkipList := !forceSniffer && dst.Addr().IsValid() && !isFakeIP
+	if useSkipList {
+		if count, ok := sd.skipList.Get(dst); ok && count > 5 {
+			log.Debugln("[嗅探] 因多次失败跳过嗅探[%s]", dst)
+			return false
+		}
+	}
+
+	host, overrideDest, err := sd.sniffDomain(conn, metadata)
+	if err != nil {
+		if useSkipList && shouldCacheSniffFailure(conn, err) {
+			sd.cacheSniffFailed(metadata)
+		}
+		log.Debugln("[嗅探] 全部嗅探失败，从 [%s:%d] 到 [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
+		return false
+	}
+
+	if !sd.domainCanReplace(host) {
+		log.Debugln("[嗅探] 跳过 SNI[%s]", host)
+		return false
+	}
+
+	if !isFakeIP && dst.Addr().IsValid() && sd.skipList.Len() > 0 {
+		sd.skipList.Delete(dst)
+	}
+
+	replaceDomain(metadata, host, overrideDest)
+	return true
 }
 
 func replaceDomain(metadata *C.Metadata, host string, overrideDest bool) {
@@ -201,65 +212,91 @@ func (sd *Dispatcher) Enable() bool {
 }
 
 func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (string, bool, error) {
-	//defer func(start time.Time) {
-	//	log.Debugln("[Sniffer] [%s] Sniffing took %s", metadata.DstIP, time.Since(start))
-	//}(time.Now())
+	// Lift SetReadDeadline + Peek(1) outside the sniffer loop so overlapping ports (e.g. 8443)
+	// peek once and route TLS ClientHello (0x16) to TLS sniffer before HTTP.
+	peeked := false
+	var firstByte byte
+	var peekBytes []byte
+	triedTLS := false
+
+	matchesTCP := func(s sniffer.Sniffer) bool {
+		return (s.SupportNetwork() == C.TCP || s.SupportNetwork() == C.ALLNet) && s.SupportPort(metadata.DstPort)
+	}
+
+	tryEntry := func(entry snifferEntry) (string, bool, bool) {
+		s := entry.sniffer
+		if len(peekBytes) == 0 {
+			bufferedLen := conn.Buffered()
+			b, err := conn.Peek(bufferedLen)
+			if err != nil {
+				log.Debugln("[嗅探] [%s] [%s] 数据长度不足，错误: %v", metadata.DstIP, s.Protocol(), err)
+				return "", false, false
+			}
+			peekBytes = b
+		}
+
+		host, err := s.SniffData(peekBytes)
+		var e *errNeedAtLeastData
+		if errors.As(err, &e) {
+			// Reject an unmet oversized request before SetReadDeadline/Peek so
+			// Peek does not block filling the bounded buffer first.
+			if r := conn.Reader(); r != nil && e.length > r.Size() && e.length > conn.Buffered() {
+				log.Debugln("[嗅探] [%s] [%s] 请求长度(%d)超出缓冲区上限(%d)，跳过", metadata.DstIP, s.Protocol(), e.length, r.Size())
+				return "", false, false
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+			b, peekErr := conn.Peek(e.length)
+			_ = conn.SetReadDeadline(time.Time{})
+			if peekErr != nil {
+				log.Debugln("[嗅探] [%s] [%s] 数据长度不足，错误: %v", metadata.DstIP, s.Protocol(), peekErr)
+				return "", false, false
+			}
+			peekBytes = b
+			host, err = s.SniffData(peekBytes)
+		}
+		if err != nil {
+			return "", false, false
+		}
+		if _, err = netip.ParseAddr(host); err == nil {
+			return "", false, false
+		}
+		return host, entry.config.OverrideDest, true
+	}
 
 	for _, entry := range sd.sniffers {
 		s := entry.sniffer
-		if (s.SupportNetwork() == C.TCP || s.SupportNetwork() == C.ALLNet) && s.SupportPort(metadata.DstPort) {
+		if !matchesTCP(s) {
+			continue
+		}
+		if !peeked {
 			_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-			_, err := conn.Peek(1)
+			b, err := conn.Peek(1)
 			_ = conn.SetReadDeadline(time.Time{})
 			if err != nil {
 				var opErr *net.OpError
 				if errors.As(err, &opErr) {
 					log.Debugln("[嗅探] [%s] [%s] 首包超时或未就绪，回退直通路由: %v", metadata.DstIP, s.Protocol(), err)
 				}
-
 				return "", false, err
 			}
-
-			bufferedLen := conn.Buffered()
-			bytes, err := conn.Peek(bufferedLen)
-			if err != nil {
-				log.Debugln("[嗅探] [%s] [%s] 数据长度不足，错误: %v", metadata.DstIP, s.Protocol(), err)
-				continue
-			}
-
-			host, err := s.SniffData(bytes)
-			var e *errNeedAtLeastData
-			if errors.As(err, &e) {
-				// Reject an unmet oversized request before SetReadDeadline/Peek so
-				// Peek does not block filling the bounded buffer first.
-				if r := conn.Reader(); r != nil && e.length > r.Size() && e.length > conn.Buffered() {
-					log.Debugln("[嗅探] [%s] [%s] 请求长度(%d)超出缓冲区上限(%d)，跳过", metadata.DstIP, s.Protocol(), e.length, r.Size())
-					continue
+			firstByte = b[0]
+			peeked = true
+			if firstByte == 0x16 {
+				triedTLS = true
+				for _, tlsEntry := range sd.sniffers {
+					if tlsEntry.sniffer.Protocol() == "tls" && matchesTCP(tlsEntry.sniffer) {
+						if host, overrideDest, ok := tryEntry(tlsEntry); ok {
+							return host, overrideDest, nil
+						}
+					}
 				}
-				//log.Debugln("[Sniffer] [%s] [%s] %v, got length: %d", metadata.DstIP, s.Protocol(), e, len(bytes))
-				_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-				bytes, err = conn.Peek(e.length)
-				_ = conn.SetReadDeadline(time.Time{})
-				//log.Debugln("[Sniffer] [%s] [%s] try again, got length: %d", metadata.DstIP, s.Protocol(), len(bytes))
-				if err != nil {
-					log.Debugln("[嗅探] [%s] [%s] 数据长度不足，错误: %v", metadata.DstIP, s.Protocol(), err)
-					continue
-				}
-				host, err = s.SniffData(bytes)
 			}
-			if err != nil {
-				//log.Debugln("[Sniffer] [%s] [%s] Sniff data failed, error: %v", metadata.DstIP, s.Protocol(), err)
-				continue
-			}
-
-			_, err = netip.ParseAddr(host)
-			if err == nil {
-				//log.Debugln("[Sniffer] [%s] [%s] Sniff data failed, got host [%s]", metadata.DstIP, s.Protocol(), host)
-				continue
-			}
-
-			//log.Debugln("[Sniffer] [%s] [%s] Sniffed [%s]", metadata.DstIP, s.Protocol(), host)
-			return host, entry.config.OverrideDest, nil
+		}
+		if triedTLS && s.Protocol() == "tls" {
+			continue
+		}
+		if host, overrideDest, ok := tryEntry(entry); ok {
+			return host, overrideDest, nil
 		}
 	}
 

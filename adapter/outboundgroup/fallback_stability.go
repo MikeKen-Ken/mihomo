@@ -17,17 +17,16 @@ func isHealthyWithinGroupTimeout(proxy C.Proxy, url string, timeout int) bool {
 		timeout = 5000
 	}
 	delay := int(proxy.LastDelayForTestUrl(url))
-	return proxy.AliveForTestUrl(url) && delay > 0 && delay < timeout
+	return delay > 0 && delay < timeout && proxy.AliveForTestUrl(url)
 }
 
 func (s *fallbackStability) current(proxies []C.Proxy, url string, timeout int) C.Proxy {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.name == "" || time.Now().After(s.until) {
+	name := s.rememberedName()
+	if name == "" {
 		return nil
 	}
 	for _, proxy := range proxies {
-		if proxy.Name() == s.name && isHealthyWithinGroupTimeout(proxy, url, timeout) {
+		if proxy.Name() == name && isHealthyWithinGroupTimeout(proxy, url, timeout) {
 			return proxy
 		}
 	}
@@ -43,18 +42,21 @@ func (s *fallbackStability) clear() {
 
 func (s *fallbackStability) rememberedName() string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.name == "" || time.Now().After(s.until) {
+	name, until := s.name, s.until
+	s.mu.Unlock()
+	if name == "" || time.Now().After(until) {
 		return ""
 	}
-	return s.name
+	return name
 }
 
 func (s *fallbackStability) remember(name string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if name != s.name {
-		s.name = name
-		s.until = time.Now().Add(2 * time.Minute)
+	if name == s.name {
+		s.mu.Unlock()
+		return
 	}
+	s.name = name
+	s.until = time.Now().Add(2 * time.Minute)
+	s.mu.Unlock()
 }

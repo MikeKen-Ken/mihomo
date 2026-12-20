@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/metacubex/mihomo/common/picker"
 	"github.com/metacubex/mihomo/component/ech/echparser"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/log"
@@ -390,45 +389,148 @@ type dnsBatchPickResult struct {
 	server string
 }
 
+const dnsHedgeDelay = 180 * time.Millisecond
+
 func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.Msg, cache bool, err error) {
 	cache = true
-	fast, pickCtx := picker.WithTimeout[dnsBatchPickResult](ctx, resolver.DefaultDNSTimeout)
-	defer fast.Close()
-	domain := msgToDomain(m)
-	_, qTypeStr := msgToQtype(m)
+	if len(clients) == 0 {
+		return nil, cache, errors.New("all DNS requests failed")
+	}
+
+	debugEnabled := log.DebugEnabled()
+	var domain, qTypeStr string
+	if debugEnabled {
+		domain = msgToDomain(m)
+		_, qTypeStr = msgToQtype(m)
+	}
+
 	for _, client := range clients {
 		if _, isRCodeClient := client.(rcodeClient); isRCodeClient {
+			pickCtx, cancel := context.WithTimeout(ctx, resolver.DefaultDNSTimeout)
+			defer cancel()
 			msg, err = client.ExchangeContext(pickCtx, m)
-			if err == nil && msg != nil {
+			if err == nil && msg != nil && debugEnabled {
 				log.Debugln("[DNS] %s (%s) 由上游应答: %s，结果: %s", domain, qTypeStr, client.Address(), msgToLogString(msg))
 			}
 			return msg, false, err
 		}
-		client := client // shadow define client to ensure the value captured by the closure will not be changed in the next loop
-		fast.Go(func() (dnsBatchPickResult, error) {
-			log.Debugln("[DNS] 解析 %s %s，来自 %s", domain, qTypeStr, client.Address())
-			resp, err := client.ExchangeContext(pickCtx, m)
-			if err != nil {
-				return dnsBatchPickResult{}, err
-			} else if cache && (resp.Rcode == D.RcodeServerFailure || resp.Rcode == D.RcodeRefused) {
-				// currently, cache indicates whether this msg was from a RCode client,
-				// so we would ignore RCode errors from RCode clients.
-				return dnsBatchPickResult{}, errors.New("server failure: " + D.RcodeToString[resp.Rcode])
-			}
-			log.Debugln("[DNS] %s --> %s，来自 %s", domain, msgToLogString(resp), client.Address())
-			return dnsBatchPickResult{msg: resp, server: client.Address()}, nil
-		})
 	}
 
-	picked := fast.Wait()
-	msg = picked.msg
-	if msg == nil {
-		err = errors.New("all DNS requests failed")
-		if fErr := fast.Error(); fErr != nil {
-			err = fmt.Errorf("%w, first error: %w", err, fErr)
+	if len(clients) == 1 {
+		pickCtx, cancel := context.WithTimeout(ctx, resolver.DefaultDNSTimeout)
+		defer cancel()
+		client := clients[0]
+		if debugEnabled {
+			log.Debugln("[DNS] 解析 %s %s，来自 %s", domain, qTypeStr, client.Address())
 		}
-	} else {
-		log.Debugln("[DNS] %s (%s) 由上游率先应答: %s，结果: %s", domain, qTypeStr, picked.server, msgToLogString(msg))
+		resp, exErr := client.ExchangeContext(pickCtx, m)
+		if exErr != nil {
+			return nil, cache, fmt.Errorf("all DNS requests failed, first error: %w", exErr)
+		}
+		if resp.Rcode == D.RcodeServerFailure || resp.Rcode == D.RcodeRefused {
+			return nil, cache, fmt.Errorf("all DNS requests failed, first error: %w", errors.New("server failure: "+D.RcodeToString[resp.Rcode]))
+		}
+		if debugEnabled {
+			log.Debugln("[DNS] %s --> %s，来自 %s", domain, msgToLogString(resp), client.Address())
+			log.Debugln("[DNS] %s (%s) 由上游率先应答: %s，结果: %s", domain, qTypeStr, client.Address(), msgToLogString(resp))
+		}
+		return resp, cache, nil
 	}
-	return
+
+	type attemptResult struct {
+		res dnsBatchPickResult
+		err error
+	}
+	pickCtx, cancel := context.WithTimeout(ctx, resolver.DefaultDNSTimeout)
+	defer cancel()
+
+	resCh := make(chan attemptResult, len(clients))
+	launch := func(client dnsClient) {
+		go func() {
+			if debugEnabled {
+				log.Debugln("[DNS] 解析 %s %s，来自 %s", domain, qTypeStr, client.Address())
+			}
+			resp, exErr := client.ExchangeContext(pickCtx, m)
+			if exErr != nil {
+				resCh <- attemptResult{err: exErr}
+				return
+			}
+			if cache && (resp.Rcode == D.RcodeServerFailure || resp.Rcode == D.RcodeRefused) {
+				// currently, cache indicates whether this msg was from a RCode client,
+				// so we would ignore RCode errors from RCode clients.
+				resCh <- attemptResult{err: errors.New("server failure: " + D.RcodeToString[resp.Rcode])}
+				return
+			}
+			if debugEnabled {
+				log.Debugln("[DNS] %s --> %s，来自 %s", domain, msgToLogString(resp), client.Address())
+			}
+			resCh <- attemptResult{res: dnsBatchPickResult{msg: resp, server: client.Address()}}
+		}()
+	}
+
+	// Fire primary immediately; stagger secondary clients after 180ms or immediately if primary errors.
+	launch(clients[0])
+	inFlight := 1
+	hedged := false
+	var firstErr error
+	timer := time.NewTimer(dnsHedgeDelay)
+	defer timer.Stop()
+
+	launchSecondaries := func() {
+		if hedged {
+			return
+		}
+		hedged = true
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		for _, client := range clients[1:] {
+			launch(client)
+			inFlight++
+		}
+	}
+
+	for inFlight > 0 {
+		if !hedged {
+			select {
+			case r := <-resCh:
+				inFlight--
+				if r.err == nil && r.res.msg != nil {
+					cancel()
+					if debugEnabled {
+						log.Debugln("[DNS] %s (%s) 由上游率先应答: %s，结果: %s", domain, qTypeStr, r.res.server, msgToLogString(r.res.msg))
+					}
+					return r.res.msg, cache, nil
+				}
+				if firstErr == nil {
+					firstErr = r.err
+				}
+				launchSecondaries()
+			case <-timer.C:
+				launchSecondaries()
+			}
+		} else {
+			r := <-resCh
+			inFlight--
+			if r.err == nil && r.res.msg != nil {
+				cancel()
+				if debugEnabled {
+					log.Debugln("[DNS] %s (%s) 由上游率先应答: %s，结果: %s", domain, qTypeStr, r.res.server, msgToLogString(r.res.msg))
+				}
+				return r.res.msg, cache, nil
+			}
+			if firstErr == nil {
+				firstErr = r.err
+			}
+		}
+	}
+
+	err = errors.New("all DNS requests failed")
+	if firstErr != nil {
+		err = fmt.Errorf("%w, first error: %w", err, firstErr)
+	}
+	return nil, cache, err
 }

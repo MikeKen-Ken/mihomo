@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/netip"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/pool"
@@ -60,9 +62,25 @@ type mrsRuleStrategy interface {
 	DumpMrs(f func(key string) bool)
 }
 
+type strategyHolder struct {
+	s ruleStrategy
+}
+
 type baseProvider struct {
 	behavior P.RuleBehavior
-	strategy ruleStrategy
+	strategy atomic.Pointer[strategyHolder]
+}
+
+func (bp *baseProvider) loadStrategy() ruleStrategy {
+	h := bp.strategy.Load()
+	if h == nil {
+		return nil
+	}
+	return h.s
+}
+
+func (bp *baseProvider) storeStrategy(s ruleStrategy) {
+	bp.strategy.Store(&strategyHolder{s: s})
 }
 
 func (bp *baseProvider) Type() P.ProviderType {
@@ -74,18 +92,47 @@ func (bp *baseProvider) Behavior() P.RuleBehavior {
 }
 
 func (bp *baseProvider) Count() int {
-	return bp.strategy.Count()
+	s := bp.loadStrategy()
+	if s == nil {
+		return 0
+	}
+	return s.Count()
 }
 
 func (bp *baseProvider) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
-	if bp.strategy == nil {
+	s := bp.loadStrategy()
+	if s == nil {
 		return false, ""
 	}
-	return bp.strategy.Match(metadata, helper)
+	return s.Match(metadata, helper)
+}
+
+func (bp *baseProvider) MatchDomain(domain string) bool {
+	s := bp.loadStrategy()
+	if s == nil {
+		return false
+	}
+	if dm, ok := s.(C.DomainMatcher); ok {
+		return dm.MatchDomain(domain)
+	}
+	ok, _ := s.Match(&C.Metadata{Host: domain}, C.RuleMatchHelper{})
+	return ok
+}
+
+func (bp *baseProvider) MatchIp(ip netip.Addr) bool {
+	s := bp.loadStrategy()
+	if s == nil {
+		return false
+	}
+	if im, ok := s.(C.IpMatcher); ok {
+		return im.MatchIp(ip)
+	}
+	ok, _ := s.Match(&C.Metadata{DstIP: ip}, C.RuleMatchHelper{})
+	return ok
 }
 
 func (bp *baseProvider) Strategy() any {
-	return bp.strategy
+	return bp.loadStrategy()
 }
 
 type ruleSetProvider struct {
@@ -118,7 +165,7 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 			Behavior:    rp.behavior.String(),
 			Format:      rp.format.String(),
 			Name:        rp.Fetcher.Name(),
-			RuleCount:   rp.strategy.Count(),
+			RuleCount:   rp.Count(),
 			Type:        rp.Type().String(),
 			UpdatedAt:   rp.UpdatedAt(),
 			VehicleType: rp.VehicleType().String(),
@@ -140,14 +187,15 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 	}
 
 	onUpdate := func(strategy ruleStrategy) {
-		rp.strategy = strategy
+		rp.storeStrategy(strategy)
 		tunnel.RuleUpdateCallback().Emit(rp)
 	}
 
-	rp.strategy = newStrategy(behavior, parse)
+	initStrategy := newStrategy(behavior, parse)
 	if len(payload) > 0 { // using as fallback rules
-		rp.strategy = rulesParseInline(payload, rp.strategy)
+		initStrategy = rulesParseInline(payload, initStrategy)
 	}
+	rp.storeStrategy(initStrategy)
 	rp.Fetcher = resource.NewFetcher(name, interval, vehicle, func(bytes []byte) (ruleStrategy, error) {
 		return rulesParse(bytes, newStrategy(behavior, parse), format)
 	}, onUpdate)
@@ -320,7 +368,7 @@ func (i *inlineProvider) MarshalJSON() ([]byte, error) {
 		providerForApi{
 			Behavior:    i.behavior.String(),
 			Name:        i.Name(),
-			RuleCount:   i.strategy.Count(),
+			RuleCount:   i.Count(),
 			Type:        i.Type().String(),
 			VehicleType: i.VehicleType().String(),
 			UpdatedAt:   i.updateAt,
@@ -332,13 +380,12 @@ func NewInlineProvider(name string, behavior P.RuleBehavior, payload []string, p
 	ip := &inlineProvider{
 		baseProvider: baseProvider{
 			behavior: behavior,
-			strategy: newStrategy(behavior, parse),
 		},
 		payload:  payload,
 		name:     name,
 		updateAt: time.Now(),
 	}
-	ip.strategy = rulesParseInline(payload, ip.strategy)
+	ip.storeStrategy(rulesParseInline(payload, newStrategy(behavior, parse)))
 
 	wrapper := &InlineProvider{
 		ip,

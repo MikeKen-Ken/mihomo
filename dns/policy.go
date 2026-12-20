@@ -51,3 +51,16 @@ func (p domainMatcherPolicy) forEachClient(fn func(dnsClient)) {
 		fn(c)
 	}
 }
+
+// MultiDomainMatcher combines multiple domain matchers into a single matcher
+// without duplicating underlying DomainSet structures in memory.
+type MultiDomainMatcher []C.DomainMatcher
+
+func (m MultiDomainMatcher) MatchDomain(domain string) bool {
+	for _, matcher := range m {
+		if matcher != nil && matcher.MatchDomain(domain) {
+			return true
+		}
+	}
+	return false
+}

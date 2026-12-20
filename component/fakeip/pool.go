@@ -37,18 +37,28 @@ type Pool struct {
 	offset     netip.Addr
 	cycle      bool
 	allocCount uint32
-	mux        sync.Mutex
+	mux        sync.RWMutex
 	ipnet      netip.Prefix
 	store      store
 }
 
 // Lookup return a fake ip with host
 func (p *Pool) Lookup(host string) netip.Addr {
+	// RFC4343: DNS Case Insensitive, we SHOULD return result with all cases.
+	host = strings.ToLower(host)
+
+	p.mux.RLock()
+	if ip, exist := p.store.GetByHost(host); exist {
+		if back, ok := p.store.GetByIP(ip); ok && strings.EqualFold(back, host) {
+			p.mux.RUnlock()
+			return ip
+		}
+	}
+	p.mux.RUnlock()
+
 	p.mux.Lock()
 	defer p.mux.Unlock()
 
-	// RFC4343: DNS Case Insensitive, we SHOULD return result with all cases.
-	host = strings.ToLower(host)
 	if ip, exist := p.store.GetByHost(host); exist {
 		if back, ok := p.store.GetByIP(ip); ok && strings.EqualFold(back, host) {
 			return ip
@@ -72,16 +82,16 @@ func (p *Pool) dropStaleMapping(host string, ip netip.Addr) {
 
 // LookBack return host with the fake ip
 func (p *Pool) LookBack(ip netip.Addr) (string, bool) {
-	p.mux.Lock()
-	defer p.mux.Unlock()
+	p.mux.RLock()
+	defer p.mux.RUnlock()
 
 	return p.store.GetByIP(ip)
 }
 
 // Exist returns if given ip exists in fake-ip pool
 func (p *Pool) Exist(ip netip.Addr) bool {
-	p.mux.Lock()
-	defer p.mux.Unlock()
+	p.mux.RLock()
+	defer p.mux.RUnlock()
 
 	return p.store.Exist(ip)
 }
@@ -164,7 +174,7 @@ func (p *Pool) get(host string) netip.Addr {
 		}
 	}
 
-	if p.cycle || p.store.Exist(p.offset) {
+	if p.cycle {
 		p.store.DelByIP(p.offset)
 	}
 
@@ -199,9 +209,13 @@ func (p *Pool) storeStateLocked() {
 
 func (p *Pool) StoreState() {
 	p.mux.Lock()
-	defer p.mux.Unlock()
-
 	p.storeStateLocked()
+	s, _ := p.store.(*cachefileStore)
+	p.mux.Unlock()
+
+	if s != nil {
+		_ = s.FlushSync()
+	}
 }
 
 func (p *Pool) restoreState() {

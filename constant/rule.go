@@ -1,6 +1,9 @@
 package constant
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // Rule Type
 const (
@@ -152,9 +155,106 @@ type RuleWrapper interface {
 	Unwrap() Rule
 }
 
+const ruleSetMatchCacheInlineCap = 8
+
+type RuleSetMatchKey struct {
+	ProviderName string
+	IsSrc        bool
+	NoResolveIP  bool
+	MetaGen      uint8
+}
+
+type RuleSetMatchEntry struct {
+	Key     RuleSetMatchKey
+	Matched bool
+	Detail  string
+}
+
+// RuleSetMatchCache is a single-goroutine per-connection memoization cache
+// for RuleSet evaluations during rule matching.
+type RuleSetMatchCache struct {
+	MetaGen uint8
+	inline  [ruleSetMatchCacheInlineCap]RuleSetMatchEntry
+	n       int
+	extra   []RuleSetMatchEntry
+	index   map[RuleSetMatchKey]int
+}
+
+func (c *RuleSetMatchCache) BumpMetaGen() {
+	if c == nil {
+		return
+	}
+	if c.MetaGen == math.MaxUint8 {
+		c.MetaGen = 0
+		c.n = 0
+		clear(c.inline[:])
+		clear(c.extra)
+		c.extra = c.extra[:0]
+		clear(c.index)
+		return
+	}
+	c.MetaGen++
+}
+
+func (c *RuleSetMatchCache) Lookup(key RuleSetMatchKey) (matched bool, detail string, ok bool) {
+	if c == nil {
+		return false, "", false
+	}
+	if c.index != nil {
+		if idx, found := c.index[key]; found {
+			entry := c.extra[idx]
+			return entry.Matched, entry.Detail, true
+		}
+		return false, "", false
+	}
+	for i := 0; i < c.n; i++ {
+		if c.inline[i].Key == key {
+			return c.inline[i].Matched, c.inline[i].Detail, true
+		}
+	}
+	return false, "", false
+}
+
+func (c *RuleSetMatchCache) Store(key RuleSetMatchKey, matched bool, detail string) {
+	if c == nil {
+		return
+	}
+	if c.index != nil {
+		if idx, found := c.index[key]; found {
+			c.extra[idx].Matched = matched
+			c.extra[idx].Detail = detail
+			return
+		}
+		c.index[key] = len(c.extra)
+		c.extra = append(c.extra, RuleSetMatchEntry{Key: key, Matched: matched, Detail: detail})
+		return
+	}
+	for i := 0; i < c.n; i++ {
+		if c.inline[i].Key == key {
+			c.inline[i].Matched = matched
+			c.inline[i].Detail = detail
+			return
+		}
+	}
+	if c.n < len(c.inline) {
+		c.inline[c.n] = RuleSetMatchEntry{Key: key, Matched: matched, Detail: detail}
+		c.n++
+		return
+	}
+	c.extra = make([]RuleSetMatchEntry, c.n, c.n+8)
+	c.index = make(map[RuleSetMatchKey]int, c.n+8)
+	copy(c.extra, c.inline[:c.n])
+	for i := range c.extra {
+		c.index[c.extra[i].Key] = i
+	}
+	c.index[key] = len(c.extra)
+	c.extra = append(c.extra, RuleSetMatchEntry{Key: key, Matched: matched, Detail: detail})
+}
+
 type RuleMatchHelper struct {
-	ResolveIP   func()
-	FindProcess func()
+	ResolveIP    func()
+	FindProcess  func()
+	RuleSetCache *RuleSetMatchCache
 }
 
 type RuleGroup interface {

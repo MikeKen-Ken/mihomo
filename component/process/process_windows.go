@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/log"
@@ -18,7 +20,35 @@ const (
 	udpTableFunc      = "GetExtendedUdpTable"
 	udpTablePid       = 1
 	queryProcNameFunc = "QueryFullProcessImageNameW"
+
+	winTableSnapshotTTL = 30 * time.Millisecond
+	winPidPathTTL       = 5 * time.Second
+	winUdpCacheTTL      = 2 * time.Second
+	winCacheCap         = 512
 )
+
+type tableSnapshot struct {
+	mu        sync.RWMutex
+	refreshMu sync.Mutex
+	buf       []byte
+	fetchedAt int64
+	sizeHint  atomic.Uint32
+}
+
+type winPidPathEntry struct {
+	path string
+	exp  int64
+}
+
+type winUdpKey struct {
+	ip   netip.Addr
+	port uint16
+}
+
+type winUdpEntry struct {
+	path string
+	exp  int64
+}
 
 var (
 	getExTCPTable uintptr
@@ -26,7 +56,34 @@ var (
 	queryProcName uintptr
 
 	once sync.Once
+
+	winTableSnaps [4]tableSnapshot // index: (isV4?1:0) | (isTCP?2:0)
+
+	winPidPathMu    sync.RWMutex
+	winPidPathCache = make(map[uint32]winPidPathEntry)
+
+	winUdpMu    sync.RWMutex
+	winUdpCache = make(map[winUdpKey]winUdpEntry)
 )
+
+func init() {
+	// Initialize sensible starting table buffer sizes so steady-state calls succeed in 1 syscall.
+	winTableSnaps[0].sizeHint.Store(16 * 1024) // udp6
+	winTableSnaps[1].sizeHint.Store(16 * 1024) // udp4
+	winTableSnaps[2].sizeHint.Store(64 * 1024) // tcp6
+	winTableSnaps[3].sizeHint.Store(64 * 1024) // tcp4
+}
+
+func tableSnapIndex(isV4, isTCP bool) int {
+	idx := 0
+	if isV4 {
+		idx |= 1
+	}
+	if isTCP {
+		idx |= 2
+	}
+	return idx
+}
 
 func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uint32, uint32, error) {
 	return 0, 0, ErrPlatformNotSupport
@@ -88,19 +145,89 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 		return 0, "", ErrInvalidNetwork
 	}
 
-	buf, err := getTransportTable(fn, family, class)
-	if err != nil {
-		return 0, "", err
+	isV4 := family == windows.AF_INET
+	isTCP := network == TCP
+	if !isTCP {
+		uk := winUdpKey{ip: ip.Unmap(), port: uint16(srcPort)}
+		now := time.Now().UnixNano()
+		winUdpMu.RLock()
+		ent, ok := winUdpCache[uk]
+		winUdpMu.RUnlock()
+		if ok && ent.exp > now {
+			return 0, ent.path, nil
+		}
 	}
 
-	s := newSearcher(family == windows.AF_INET, network == TCP)
-
-	pid, err := s.Search(buf, ip, uint16(srcPort))
+	s := newSearcher(isV4, isTCP)
+	snap := &winTableSnaps[tableSnapIndex(isV4, isTCP)]
+	pid, err := findPidInSnapshot(snap, fn, family, class, s, ip, uint16(srcPort))
 	if err != nil {
 		return 0, "", err
 	}
 	pp, err := getExecPathFromPID(pid)
+	if err == nil && !isTCP && pp != "" {
+		uk := winUdpKey{ip: ip.Unmap(), port: uint16(srcPort)}
+		now := time.Now().UnixNano()
+		winUdpMu.Lock()
+		if len(winUdpCache) >= winCacheCap {
+			for k, v := range winUdpCache {
+				if v.exp <= now {
+					delete(winUdpCache, k)
+				}
+			}
+			if len(winUdpCache) >= winCacheCap {
+				clear(winUdpCache)
+			}
+		}
+		winUdpCache[uk] = winUdpEntry{path: pp, exp: now + int64(winUdpCacheTTL)}
+		winUdpMu.Unlock()
+	}
 	return 0, pp, err
+}
+
+func findPidInSnapshot(snap *tableSnapshot, fn uintptr, family int, class int, s *searcher, ip netip.Addr, port uint16) (uint32, error) {
+	now := time.Now().UnixNano()
+
+	// Fast path: check fresh shared snapshot under RLock (zero syscalls on bursts).
+	snap.mu.RLock()
+	seenAt := snap.fetchedAt
+	if len(snap.buf) > 0 && now-seenAt <= int64(winTableSnapshotTTL) {
+		pid, err := s.Search(snap.buf, ip, port)
+		snap.mu.RUnlock()
+		if err == nil {
+			return pid, nil
+		}
+	} else {
+		snap.mu.RUnlock()
+	}
+
+	// Miss-through refresh serialized per table family to coalesce concurrent misses.
+	snap.refreshMu.Lock()
+	defer snap.refreshMu.Unlock()
+
+	snap.mu.RLock()
+	if snap.fetchedAt > seenAt && len(snap.buf) > 0 {
+		pid, err := s.Search(snap.buf, ip, port)
+		snap.mu.RUnlock()
+		if err == nil {
+			return pid, nil
+		}
+	} else {
+		snap.mu.RUnlock()
+	}
+
+	buf, err := getTransportTableWithHint(fn, family, class, &snap.sizeHint)
+	if err != nil {
+		return 0, err
+	}
+	fetchedAt := time.Now().UnixNano()
+
+	snap.mu.Lock()
+	snap.buf = buf
+	snap.fetchedAt = fetchedAt
+	snap.mu.Unlock()
+
+	return s.Search(buf, ip, port)
 }
 
 type searcher struct {
@@ -177,20 +304,46 @@ func newSearcher(isV4, isTCP bool) *searcher {
 	}
 }
 
-func getTransportTable(fn uintptr, family int, class int) ([]byte, error) {
-	for size, buf := uint32(8), make([]byte, 8); ; {
+func getTransportTableWithHint(fn uintptr, family int, class int, sizeHint *atomic.Uint32) ([]byte, error) {
+	hint := sizeHint.Load()
+	if hint < 4096 {
+		hint = 4096
+	}
+	for size, buf := hint, make([]byte, hint); ; {
 		ptr := unsafe.Pointer(&buf[0])
 		err, _, _ := syscall.Syscall6(fn, 6, uintptr(ptr), uintptr(unsafe.Pointer(&size)), 0, uintptr(family), uintptr(class), 0)
 
 		switch err {
 		case 0:
+			// Keep hint slightly above observed table size (bounded) to avoid 2nd syscall on slight growth.
+			next := size + size/4
+			if next < 4096 {
+				next = 4096
+			} else if next > 16*1024*1024 {
+				next = 16 * 1024 * 1024
+			}
+			sizeHint.Store(next)
 			return buf, nil
 		case uintptr(syscall.ERROR_INSUFFICIENT_BUFFER):
+			if size < 8 {
+				size = 8
+			}
+			next := size + size/4
+			if next < size {
+				next = size
+			}
+			size = next
 			buf = make([]byte, size)
 		default:
 			return nil, fmt.Errorf("syscall error: %d", err)
 		}
 	}
+}
+
+func getTransportTable(fn uintptr, family int, class int) ([]byte, error) {
+	var hint atomic.Uint32
+	hint.Store(64 * 1024)
+	return getTransportTableWithHint(fn, family, class, &hint)
 }
 
 func readNativeUint32(b []byte) uint32 {
@@ -207,6 +360,14 @@ func getExecPathFromPID(pid uint32) (string, error) {
 		// reserved pid for windows kernel image
 		return ":System", nil
 	}
+	now := time.Now().UnixNano()
+	winPidPathMu.RLock()
+	ent, ok := winPidPathCache[pid]
+	winPidPathMu.RUnlock()
+	if ok && ent.exp > now {
+		return ent.path, nil
+	}
+
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
 		return "", err
@@ -225,5 +386,19 @@ func getExecPathFromPID(pid uint32) (string, error) {
 	if r1 == 0 {
 		return "", err
 	}
-	return syscall.UTF16ToString(buf[:size]), nil
+	pp := syscall.UTF16ToString(buf[:size])
+	winPidPathMu.Lock()
+	if len(winPidPathCache) >= winCacheCap {
+		for k, v := range winPidPathCache {
+			if v.exp <= now {
+				delete(winPidPathCache, k)
+			}
+		}
+		if len(winPidPathCache) >= winCacheCap {
+			clear(winPidPathCache)
+		}
+	}
+	winPidPathCache[pid] = winPidPathEntry{path: pp, exp: now + int64(winPidPathTTL)}
+	winPidPathMu.Unlock()
+	return pp, nil
 }

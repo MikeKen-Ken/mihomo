@@ -259,6 +259,19 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		return
 	}
 
+	scheduleRetry := func(attempt int) {
+		delay := 150 * time.Millisecond
+		if attempt == 0 {
+			delay = 50 * time.Millisecond
+		}
+		go func() {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			<-timer.C
+			r.group.DoChan(q.String(), fn)
+		}()
+	}
+
 	ch := r.group.DoChan(q.String(), fn)
 
 	var result singleflight.Result[*D.Msg]
@@ -275,7 +288,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 				result := <-ch
 				ret, err, shared := result.Val, result.Err, result.Shared
 				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
+					scheduleRetry(ret.Opcode)
 				}
 			}()
 			return nil, ctx.Err()
@@ -284,7 +297,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 
 	ret, err, shared := result.Val, result.Err, result.Shared
 	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(q.String(), fn)
+		scheduleRetry(ret.Opcode)
 	}
 
 	if err == nil {
@@ -604,17 +617,11 @@ func NewResolverFromClient(client dnsClient) *Resolver {
 }
 
 func NewResolver(config Config) (rs Resolvers) {
-	defaultResolver := &Resolver{
-		ipv6:        false,
-		main:        transform(config.Default, nil),
-		cache:       config.newCache(),
-		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-	}
-
 	var nameServerCache []struct {
 		NameServer
 		dnsClient
 	}
+	var defaultResolver *Resolver
 	cacheTransform := func(nameserver []NameServer) (result []dnsClient) {
 	LOOP:
 		for _, ns := range nameserver {
@@ -636,6 +643,13 @@ func NewResolver(config Config) (rs Resolvers) {
 			}
 		}
 		return
+	}
+
+	defaultResolver = &Resolver{
+		ipv6:        false,
+		main:        cacheTransform(config.Default),
+		cache:       config.newCache(),
+		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 	}
 
 	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy) {

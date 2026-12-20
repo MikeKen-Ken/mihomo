@@ -174,9 +174,7 @@ func (f *Fallback) usesProxyForRecovery(proxyName string) (bool, manualSelection
 	}
 
 	if first, ordered := f.firstRuntimeOrderedHealthyOrTarget(proxies, f.testUrl, proxyName); ordered {
-		if first != nil {
-			return first.Name() == proxyName, selection
-		}
+		return first != nil && first.Name() == proxyName, selection
 	}
 
 	timeoutMs := f.TestTimeout
@@ -347,13 +345,14 @@ func (f *Fallback) findAliveProxyWithSelection(touch bool) (C.Proxy, manualSelec
 			f.stable.remember(proxy.Name())
 			return proxy, selection
 		}
-	}
-	// 自动模式：返回第一个可用的节点
-	for _, proxy := range proxies {
-		// Only use proxy if alive and delay is within group timeout
-		if isHealthyWithinGroupTimeout(proxy, f.testUrl, timeoutMs) {
-			f.stable.remember(proxy.Name())
-			return proxy, selection
+	} else {
+		// 自动模式：返回第一个可用的节点
+		for _, proxy := range proxies {
+			// Only use proxy if alive and delay is within group timeout
+			if isHealthyWithinGroupTimeout(proxy, f.testUrl, timeoutMs) {
+				f.stable.remember(proxy.Name())
+				return proxy, selection
+			}
 		}
 	}
 

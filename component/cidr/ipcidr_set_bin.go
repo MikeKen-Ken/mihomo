@@ -54,23 +54,32 @@ func ReadIpCidrSet(r io.Reader) (ss *IpCidrSet, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if length < 1 {
+	if length < 1 || length > 1<<28 {
 		return nil, errors.New("length is invalid")
 	}
 	ss.rr = make([]netipx.IPRange, length)
-	for i := int64(0); i < length; i++ {
-		var a16 [16]byte
-		err = binary.Read(r, binary.BigEndian, &a16)
-		if err != nil {
+	const chunkRanges = 1024
+	chunk := chunkRanges
+	if length < int64(chunk) {
+		chunk = int(length)
+	}
+	buf := make([]byte, chunk*32)
+	for i := int64(0); i < length; {
+		batch := chunk
+		if rem := length - i; rem < int64(batch) {
+			batch = int(rem)
+		}
+		b := buf[:batch*32]
+		if _, err = io.ReadFull(r, b); err != nil {
 			return nil, err
 		}
-		from := netip.AddrFrom16(a16).Unmap()
-		err = binary.Read(r, binary.BigEndian, &a16)
-		if err != nil {
-			return nil, err
+		for j := 0; j < batch; j++ {
+			off := j * 32
+			from := netip.AddrFrom16([16]byte(b[off : off+16])).Unmap()
+			to := netip.AddrFrom16([16]byte(b[off+16 : off+32])).Unmap()
+			ss.rr[i+int64(j)] = netipx.IPRangeFrom(from, to)
 		}
-		to := netip.AddrFrom16(a16).Unmap()
-		ss.rr[i] = netipx.IPRangeFrom(from, to)
+		i += int64(batch)
 	}
 
 	return ss, nil

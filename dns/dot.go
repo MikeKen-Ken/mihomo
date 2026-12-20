@@ -17,7 +17,10 @@ import (
 	D "github.com/miekg/dns"
 )
 
-const maxOldDotConns = 8
+const (
+	maxOldDotConns        = 8
+	dotCancelDrainTimeout = 500 * time.Millisecond
+)
 
 type dnsOverTLS struct {
 	port           string
@@ -25,6 +28,7 @@ type dnsOverTLS struct {
 	dialer         *dnsDialer
 	skipCertVerify bool
 	disableReuse   bool
+	closed         atomic.Bool
 
 	access      sync.Mutex
 	connections deque.Deque[net.Conn] // LIFO
@@ -84,20 +88,27 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 				UDPSize: dClient.UDPSize,
 			}
 
-			var canceledByCtx atomic.Bool
+			// Avoid tearing down a healthy pooled TLS connection solely because the caller's
+			// hedged context was canceled; allow a short drain window so the framed reply finishes.
+			var deadlineMu sync.Mutex
+			finished := false
 			stopCancel := context.AfterFunc(ctx, func() {
-				canceledByCtx.Store(true)
-				_ = conn.SetDeadline(time.Now())
+				deadlineMu.Lock()
+				if !finished {
+					_ = conn.SetDeadline(time.Now().Add(dotCancelDrainTimeout))
+				}
+				deadlineMu.Unlock()
 			})
 			msg, _, err = dClient.ExchangeWithConn(m, dConn)
+			deadlineMu.Lock()
+			finished = true
+			_ = conn.SetDeadline(time.Time{})
+			deadlineMu.Unlock()
 			stopCancel()
-			if err != nil || canceledByCtx.Load() {
+			if err != nil {
 				_ = conn.Close()
 				conn = nil
-				if canceledByCtx.Load() {
-					if err == nil {
-						err = ctx.Err()
-					}
+				if ctx.Err() != nil {
 					return
 				}
 				if isOldConn { // retry
@@ -106,8 +117,13 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 				return
 			}
 
-			if !t.disableReuse {
+			if !t.disableReuse && !t.closed.Load() {
 				t.access.Lock()
+				if t.closed.Load() {
+					t.access.Unlock()
+					_ = conn.Close()
+					return
+				}
 				if t.connections.Len() >= maxOldDotConns {
 					oldConn := t.connections.PopFront()
 					go oldConn.Close() // close in a new goroutine, not blocking the current task
@@ -168,6 +184,7 @@ func (t *dnsOverTLS) ResetConnection() {
 
 func (t *dnsOverTLS) Close() error {
 	runtime.SetFinalizer(t, nil)
+	t.closed.Store(true)
 	t.ResetConnection()
 	return nil
 }

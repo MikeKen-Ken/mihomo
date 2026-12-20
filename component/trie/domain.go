@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const (
@@ -89,24 +90,105 @@ func (t *DomainTrie[T]) insert(parts []string, data T) {
 	node.setData(data)
 }
 
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r'
+}
+
 // Search is the most important part of the Trie.
 // Priority as:
 // 1. static part
 // 2. wildcard domain
 // 2. dot wildcard domain
 func (t *DomainTrie[T]) Search(domain string) *Node[T] {
-	parts, valid := ValidAndSplitDomain(domain)
-	if !valid || parts[0] == "" {
+	if t == nil || t.root == nil || domain == "" {
+		return nil
+	}
+	first := domain[0]
+	last := domain[len(domain)-1]
+	if first == domainStepByte || last == domainStepByte {
+		return nil
+	}
+	if (first < utf8.RuneSelf && isASCIISpace(first)) || (last < utf8.RuneSelf && isASCIISpace(last)) {
 		return nil
 	}
 
-	n := t.search(t.root, parts)
+	hasUpper := false
+	hasNonASCII := false
+	prevDot := false
+	for i := 0; i < len(domain); i++ {
+		b := domain[i]
+		if b >= utf8.RuneSelf {
+			hasNonASCII = true
+			break
+		}
+		if b == domainStepByte {
+			if prevDot {
+				return nil
+			}
+			prevDot = true
+		} else {
+			prevDot = false
+			if b >= 'A' && b <= 'Z' {
+				hasUpper = true
+			}
+		}
+	}
+
+	var n *Node[T]
+	if hasNonASCII {
+		parts, valid := ValidAndSplitDomain(domain)
+		if !valid || parts[0] == "" {
+			return nil
+		}
+		n = t.search(t.root, parts)
+	} else {
+		query := domain
+		if hasUpper {
+			if len(domain) <= 256 {
+				var buf [256]byte
+				for i := 0; i < len(domain); i++ {
+					b := domain[i]
+					if b >= 'A' && b <= 'Z' {
+						b += 'a' - 'A'
+					}
+					buf[i] = b
+				}
+				query = unsafe.String(&buf[0], len(domain))
+			} else {
+				query = strings.ToLower(domain)
+			}
+		}
+		n = t.searchReverse(t.root, query, len(query))
+	}
 
 	if n.isEmpty() {
 		return nil
 	}
 
 	return n
+}
+
+func (t *DomainTrie[T]) searchReverse(node *Node[T], domain string, end int) *Node[T] {
+	if end <= 0 {
+		return node
+	}
+	dot := strings.LastIndexByte(domain[:end], domainStepByte)
+	label := domain[dot+1 : end]
+	nextEnd := dot
+
+	if c := node.getChild(label); c != nil {
+		if n := t.searchReverse(c, domain, nextEnd); !n.isEmpty() {
+			return n
+		}
+	}
+
+	if c := node.getChild(wildcard); c != nil {
+		if n := t.searchReverse(c, domain, nextEnd); !n.isEmpty() {
+			return n
+		}
+	}
+
+	return node.getChild(dotWildcard)
 }
 
 func (t *DomainTrie[T]) search(node *Node[T], parts []string) *Node[T] {

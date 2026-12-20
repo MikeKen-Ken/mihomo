@@ -17,12 +17,16 @@ const (
 type RecentClosedItem struct {
 	Info      TrackerInfo
 	ClosedAt  time.Time
+	Seq       uint64
 	dedupeKey string
 }
 
 type recentClosedBuffer struct {
-	mu      sync.Mutex
-	entries []RecentClosedItem
+	mu             sync.Mutex
+	seq            uint64
+	entries        []RecentClosedItem
+	dedupeIndex    map[string]int
+	oldestClosedAt time.Time
 }
 
 var recentClosed recentClosedBuffer
@@ -90,45 +94,115 @@ func recordRecentClosedIfNeeded(info *TrackerInfo) {
 	recentClosed.mu.Lock()
 	defer recentClosed.mu.Unlock()
 	recentClosed.pruneLocked(now)
+	recentClosed.seq++
+	item.Seq = recentClosed.seq
 	if hasKey {
-		for i := range recentClosed.entries {
-			if recentClosed.entries[i].dedupeKey == key {
-				recentClosed.entries[i] = item
-				return
+		if idx, ok := recentClosed.dedupeIndex[key]; ok && idx >= 0 && idx < len(recentClosed.entries) && recentClosed.entries[idx].dedupeKey == key {
+			recentClosed.entries[idx] = item
+			if recentClosed.oldestClosedAt.IsZero() || item.ClosedAt.Before(recentClosed.oldestClosedAt) {
+				recentClosed.oldestClosedAt = item.ClosedAt
 			}
+			return
 		}
 	}
 	recentClosed.entries = append(recentClosed.entries, item)
+	if recentClosed.oldestClosedAt.IsZero() || item.ClosedAt.Before(recentClosed.oldestClosedAt) {
+		recentClosed.oldestClosedAt = item.ClosedAt
+	}
 	if len(recentClosed.entries) > recentClosedMaxEntries {
 		overflow := len(recentClosed.entries) - recentClosedMaxEntries
 		copy(recentClosed.entries, recentClosed.entries[overflow:])
 		clear(recentClosed.entries[recentClosedMaxEntries:])
 		recentClosed.entries = recentClosed.entries[:recentClosedMaxEntries]
+		recentClosed.rebuildIndexLocked()
+		return
+	}
+	if hasKey {
+		if recentClosed.dedupeIndex == nil {
+			recentClosed.dedupeIndex = make(map[string]int)
+		}
+		recentClosed.dedupeIndex[key] = len(recentClosed.entries) - 1
 	}
 }
 
 func (b *recentClosedBuffer) pruneLocked(now time.Time) {
+	if len(b.entries) == 0 {
+		b.oldestClosedAt = time.Time{}
+		return
+	}
 	cutoff := now.Add(-recentClosedMaxAge)
+	if !b.oldestClosedAt.IsZero() && b.oldestClosedAt.After(cutoff) {
+		return
+	}
 	i := 0
+	var oldest time.Time
+	removed := false
 	for _, e := range b.entries {
 		if e.ClosedAt.After(cutoff) {
 			b.entries[i] = e
+			if oldest.IsZero() || e.ClosedAt.Before(oldest) {
+				oldest = e.ClosedAt
+			}
 			i++
+		} else {
+			removed = true
 		}
+	}
+	if !removed {
+		b.oldestClosedAt = oldest
+		return
 	}
 	clear(b.entries[i:])
 	b.entries = b.entries[:i]
+	b.rebuildIndexLocked()
+}
+
+func (b *recentClosedBuffer) rebuildIndexLocked() {
+	if b.dedupeIndex == nil {
+		if len(b.entries) == 0 {
+			b.oldestClosedAt = time.Time{}
+			return
+		}
+		b.dedupeIndex = make(map[string]int, len(b.entries))
+	} else {
+		clear(b.dedupeIndex)
+	}
+	var oldest time.Time
+	for idx, e := range b.entries {
+		if e.dedupeKey != "" {
+			b.dedupeIndex[e.dedupeKey] = idx
+		}
+		if oldest.IsZero() || e.ClosedAt.Before(oldest) {
+			oldest = e.ClosedAt
+		}
+	}
+	b.oldestClosedAt = oldest
 }
 
 func cloneRecentClosed() []RecentClosedItem {
+	items, _ := cloneRecentClosedSince(0)
+	return items
+}
+
+func cloneRecentClosedSince(sinceSeq uint64) ([]RecentClosedItem, uint64) {
 	recentClosed.mu.Lock()
 	defer recentClosed.mu.Unlock()
 	now := time.Now()
 	recentClosed.pruneLocked(now)
-	if len(recentClosed.entries) == 0 {
-		return nil
+	head := recentClosed.seq
+	if len(recentClosed.entries) == 0 || sinceSeq >= head {
+		return nil, head
 	}
-	out := make([]RecentClosedItem, len(recentClosed.entries))
-	copy(out, recentClosed.entries)
-	return out
+	if sinceSeq == 0 {
+		out := make([]RecentClosedItem, len(recentClosed.entries))
+		copy(out, recentClosed.entries)
+		return out, head
+	}
+	var out []RecentClosedItem
+	for _, e := range recentClosed.entries {
+		if e.Seq > sinceSeq {
+			out = append(out, e)
+		}
+	}
+	return out, head
 }

@@ -34,22 +34,21 @@ func (ps *Process) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, 
 	if helper.FindProcess != nil {
 		helper.FindProcess()
 	}
-	var target string
 	switch ps.ruleType {
-	case C.ProcessName, C.ProcessNameRegex, C.ProcessNameWildcard:
-		target = metadata.Process
-	default:
-		target = metadata.ProcessPath
-	}
-
-	switch ps.ruleType {
-	case C.ProcessNameRegex, C.ProcessPathRegex:
-		match, _ := ps.regexp.MatchString(target)
+	case C.ProcessNameRegex:
+		match, _ := ps.regexp.MatchString(metadata.Process)
 		return match, ps.adapter
-	case C.ProcessNameWildcard, C.ProcessPathWildcard:
-		return wildcard.Match(ps.patternLower, strings.ToLower(target)), ps.adapter
+	case C.ProcessPathRegex:
+		match, _ := ps.regexp.MatchString(metadata.ProcessPath)
+		return match, ps.adapter
+	case C.ProcessNameWildcard:
+		return wildcard.Match(ps.patternLower, metadata.ProcessLower()), ps.adapter
+	case C.ProcessPathWildcard:
+		return wildcard.Match(ps.patternLower, metadata.ProcessPathLower()), ps.adapter
+	case C.ProcessName:
+		return metadata.ProcessLower() == ps.patternLower, ps.adapter
 	default:
-		return strings.EqualFold(target, ps.pattern), ps.adapter
+		return metadata.ProcessPathLower() == ps.patternLower, ps.adapter
 	}
 }
 

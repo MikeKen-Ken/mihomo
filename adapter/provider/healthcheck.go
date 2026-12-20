@@ -2,6 +2,9 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +27,7 @@ type HealthCheckOption struct {
 type extraOption struct {
 	expectedStatus utils.IntRanges[uint16]
 	filters        map[string]struct{}
+	filterReg      *regexp2.Regexp
 }
 
 type HealthCheck struct {
@@ -57,13 +61,111 @@ func (hc *HealthCheck) snapshotProxies() []C.Proxy {
 	return proxies
 }
 
+const probeDedupTTL = 5 * time.Second
+
+type probeDedupResult struct {
+	delay uint16
+	err   error
+	alive bool
+}
+
+type probeDedupCall struct {
+	done   chan struct{}
+	result probeDedupResult
+}
+
+type probeDedupCacheEntry struct {
+	result    probeDedupResult
+	expiresAt time.Time
+}
+
+var (
+	probeDedupMu       sync.Mutex
+	probeDedupInFlight = make(map[string]*probeDedupCall)
+	probeDedupRecent   = make(map[string]probeDedupCacheEntry)
+)
+
+func probeDedupKeyFor(p C.Proxy, url string, expectedStatus utils.IntRanges[uint16]) string {
+	statusStr := expectedStatus.String()
+	rv := reflect.ValueOf(p)
+	if rv.IsValid() && rv.Kind() == reflect.Ptr && !rv.IsNil() {
+		return fmt.Sprintf("ptr:%x|%s|%s|%s", rv.Pointer(), p.Name(), url, statusStr)
+	}
+	return fmt.Sprintf("name:%s|%s|%s", p.Name(), url, statusStr)
+}
+
+func runDedupedURLTest(ctx context.Context, p C.Proxy, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error, bool) {
+	key := probeDedupKeyFor(p, url, expectedStatus)
+	now := time.Now()
+
+	probeDedupMu.Lock()
+	if len(probeDedupRecent) > 256 {
+		for k, entry := range probeDedupRecent {
+			if !now.Before(entry.expiresAt) {
+				delete(probeDedupRecent, k)
+			}
+		}
+	}
+	if entry, ok := probeDedupRecent[key]; ok && now.Before(entry.expiresAt) {
+		probeDedupMu.Unlock()
+		return entry.result.delay, entry.result.err, entry.result.alive
+	}
+	if call, ok := probeDedupInFlight[key]; ok {
+		probeDedupMu.Unlock()
+		select {
+		case <-call.done:
+			return call.result.delay, call.result.err, call.result.alive
+		case <-ctx.Done():
+			return 0, ctx.Err(), false
+		}
+	}
+	call := &probeDedupCall{done: make(chan struct{})}
+	probeDedupInFlight[key] = call
+	probeDedupMu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			probeDedupMu.Lock()
+			if probeDedupInFlight[key] == call {
+				delete(probeDedupInFlight, key)
+			}
+			close(call.done)
+			probeDedupMu.Unlock()
+		}
+	}()
+
+	delay, err := p.URLTest(ctx, url, expectedStatus)
+	alive := err == nil && p.AliveForTestUrl(url)
+	res := probeDedupResult{delay: delay, err: err, alive: alive}
+
+	probeDedupMu.Lock()
+	call.result = res
+	if probeDedupInFlight[key] == call {
+		delete(probeDedupInFlight, key)
+	}
+	if ctx.Err() == nil {
+		probeDedupRecent[key] = probeDedupCacheEntry{
+			result:    res,
+			expiresAt: time.Now().Add(probeDedupTTL),
+		}
+	}
+	close(call.done)
+	completed = true
+	probeDedupMu.Unlock()
+
+	return delay, err, alive
+}
+
 func (hc *HealthCheck) process() {
 	interval := hc.getInterval()
 	if interval <= 0 {
 		interval = time.Minute
 	}
 	ticker := time.NewTicker(interval)
-	go hc.check()
+	if !hc.lazy {
+		go hc.check()
+	}
 	for {
 		select {
 		case <-ticker.C:
@@ -150,13 +252,36 @@ func (hc *HealthCheck) notifyHealthCheckCallbacks() {
 func splitAndAddFiltersToExtra(filter string, option *extraOption) {
 	filter = strings.TrimSpace(filter)
 	if len(filter) != 0 {
+		changed := false
 		for _, regex := range strings.Split(filter, "`") {
 			regex = strings.TrimSpace(regex)
 			if len(regex) != 0 {
-				option.filters[regex] = struct{}{}
+				if _, exists := option.filters[regex]; !exists {
+					option.filters[regex] = struct{}{}
+					changed = true
+				}
 			}
 		}
+		if changed {
+			option.filterReg = nil
+		}
 	}
+}
+
+func compileExtraFilter(option *extraOption) *regexp2.Regexp {
+	if option == nil || len(option.filters) == 0 {
+		return nil
+	}
+	if option.filterReg != nil {
+		return option.filterReg
+	}
+	filters := make([]string, 0, len(option.filters))
+	for filter := range option.filters {
+		filters = append(filters, filter)
+	}
+	slices.Sort(filters)
+	option.filterReg = regexp2.MustCompile(strings.Join(filters, "|"), regexp2.None)
+	return option.filterReg
 }
 
 func (hc *HealthCheck) auto() bool {
@@ -240,8 +365,14 @@ func cloneExtraOption(option *extraOption) *extraOption {
 		return nil
 	}
 
-	clone := &extraOption{expectedStatus: option.expectedStatus}
+	clone := &extraOption{
+		expectedStatus: option.expectedStatus,
+		filterReg:      option.filterReg,
+	}
 	if len(option.filters) != 0 {
+		if clone.filterReg == nil {
+			clone.filterReg = compileExtraFilter(option)
+		}
 		clone.filters = make(map[string]struct{}, len(option.filters))
 		for filter := range option.filters {
 			clone.filters[filter] = struct{}{}
@@ -261,13 +392,9 @@ func (hc *HealthCheck) execute(url, uid string, option *extraOption, stopOnFirst
 	var expectedStatus utils.IntRanges[uint16]
 	if option != nil {
 		expectedStatus = option.expectedStatus
-		if len(option.filters) != 0 {
-			filters := make([]string, 0, len(option.filters))
-			for filter := range option.filters {
-				filters = append(filters, filter)
-			}
-
-			filterReg = regexp2.MustCompile(strings.Join(filters, "|"), regexp2.None)
+		filterReg = option.filterReg
+		if filterReg == nil && len(option.filters) != 0 {
+			filterReg = compileExtraFilter(option)
 		}
 	}
 
@@ -323,8 +450,7 @@ func (hc *HealthCheck) execute(url, uid string, option *extraOption, stopOnFirst
 				defer ReleaseHealthCheckWorker()
 				ctx, cancel := context.WithTimeout(base, hc.timeout)
 				defer cancel()
-				_, err := p.URLTest(ctx, url, expectedStatus)
-				alive := err == nil && p.AliveForTestUrl(url)
+				_, _, alive := runDedupedURLTest(ctx, p, url, expectedStatus)
 				if alive {
 					healthyMux.Lock()
 					foundHealthy = true

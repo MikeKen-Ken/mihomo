@@ -50,10 +50,34 @@ func (ss *DomainSet) WriteBin(w io.Writer) (err error) {
 	return nil
 }
 
+func readUint64Slice(r io.Reader, n int64, buf []byte) ([]uint64, error) {
+	if n < 1 || n > 1<<28 {
+		return nil, errors.New("length is invalid")
+	}
+	out := make([]uint64, n)
+	chunk := len(buf) / 8
+	for i := int64(0); i < n; {
+		batch := chunk
+		if rem := n - i; rem < int64(batch) {
+			batch = int(rem)
+		}
+		b := buf[:batch*8]
+		if _, err := io.ReadFull(r, b); err != nil {
+			return nil, err
+		}
+		for j := 0; j < batch; j++ {
+			off := j * 8
+			out[i+int64(j)] = binary.BigEndian.Uint64(b[off : off+8])
+		}
+		i += int64(batch)
+	}
+	return out, nil
+}
+
 func ReadDomainSetBin(r io.Reader) (ds *DomainSet, err error) {
 	// version
-	version := make([]byte, 1)
-	_, err = io.ReadFull(r, version)
+	var version [1]byte
+	_, err = io.ReadFull(r, version[:])
 	if err != nil {
 		return nil, err
 	}
@@ -63,21 +87,16 @@ func ReadDomainSetBin(r io.Reader) (ds *DomainSet, err error) {
 
 	ds = &DomainSet{}
 	var length int64
+	chunkBuf := make([]byte, 8192)
 
 	// leaves
 	err = binary.Read(r, binary.BigEndian, &length)
 	if err != nil {
 		return nil, err
 	}
-	if length < 1 {
-		return nil, errors.New("length is invalid")
-	}
-	ds.leaves = make([]uint64, length)
-	for i := int64(0); i < length; i++ {
-		err = binary.Read(r, binary.BigEndian, &ds.leaves[i])
-		if err != nil {
-			return nil, err
-		}
+	ds.leaves, err = readUint64Slice(r, length, chunkBuf)
+	if err != nil {
+		return nil, err
 	}
 
 	// labelBitmap
@@ -85,15 +104,9 @@ func ReadDomainSetBin(r io.Reader) (ds *DomainSet, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if length < 1 {
-		return nil, errors.New("length is invalid")
-	}
-	ds.labelBitmap = make([]uint64, length)
-	for i := int64(0); i < length; i++ {
-		err = binary.Read(r, binary.BigEndian, &ds.labelBitmap[i])
-		if err != nil {
-			return nil, err
-		}
+	ds.labelBitmap, err = readUint64Slice(r, length, chunkBuf)
+	if err != nil {
+		return nil, err
 	}
 
 	// labels
@@ -101,7 +114,7 @@ func ReadDomainSetBin(r io.Reader) (ds *DomainSet, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if length < 1 {
+	if length < 1 || length > 1<<30 {
 		return nil, errors.New("length is invalid")
 	}
 	ds.labels = make([]byte, length)

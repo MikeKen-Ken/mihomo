@@ -3,6 +3,7 @@ package compiler
 import (
 	"strings"
 
+	"github.com/metacubex/mihomo/component/wildcard"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -20,12 +21,36 @@ type stepKind uint8
 const (
 	stepRaw stepKind = iota
 	stepDomainRun
+	stepProcessRun
 )
 
 type step struct {
 	kind stepKind
 	raw  C.Rule
 	run  *domainRun
+	prun *processRun
+}
+
+type processWildcardKind uint8
+
+const (
+	pwExact processWildcardKind = iota
+	pwPrefix
+	pwSuffix
+	pwContains
+	pwGlob
+)
+
+type processWildcardEntry struct {
+	kind    processWildcardKind
+	pattern string
+	idx     int
+}
+
+type processRun struct {
+	rules     []C.Rule
+	exact     map[string]int
+	wildcards []processWildcardEntry
 }
 
 type domainRun struct {
@@ -53,8 +78,109 @@ func isCompilableDomainRule(r C.Rule) bool {
 	}
 }
 
-// Compile compiles contiguous side-effect-free domain rules into indexed lookup
-// runs while strictly preserving original rule evaluation order and semantics.
+func isCompilableProcessRule(r C.Rule) bool {
+	if r == nil || r.Payload() == "" {
+		return false
+	}
+	switch r.RuleType() {
+	case C.ProcessName, C.ProcessNameWildcard:
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyProcessWildcard(patternLower string) (processWildcardKind, string) {
+	if !strings.ContainsAny(patternLower, "*?") {
+		return pwExact, patternLower
+	}
+	if strings.ContainsRune(patternLower, '?') {
+		return pwGlob, patternLower
+	}
+	if strings.HasPrefix(patternLower, "*") && strings.HasSuffix(patternLower, "*") && len(patternLower) > 2 {
+		inner := patternLower[1 : len(patternLower)-1]
+		if !strings.ContainsRune(inner, '*') {
+			return pwContains, inner
+		}
+	}
+	if strings.HasSuffix(patternLower, "*") && strings.IndexByte(patternLower, '*') == len(patternLower)-1 {
+		return pwPrefix, patternLower[:len(patternLower)-1]
+	}
+	if strings.HasPrefix(patternLower, "*") && strings.IndexByte(patternLower[1:], '*') == -1 {
+		return pwSuffix, patternLower[1:]
+	}
+	return pwGlob, patternLower
+}
+
+func buildProcessRun(rules []C.Rule) *processRun {
+	pr := &processRun{rules: rules}
+	for idx, r := range rules {
+		payload := strings.ToLower(r.Payload())
+		switch r.RuleType() {
+		case C.ProcessName:
+			if pr.exact == nil {
+				pr.exact = make(map[string]int)
+			}
+			pr.exact[payload] = idx
+		case C.ProcessNameWildcard:
+			kind, pat := classifyProcessWildcard(payload)
+			if kind == pwExact {
+				if pr.exact == nil {
+					pr.exact = make(map[string]int)
+				}
+				if _, exists := pr.exact[pat]; !exists {
+					pr.exact[pat] = idx
+				}
+				continue
+			}
+			pr.wildcards = append(pr.wildcards, processWildcardEntry{
+				kind:    kind,
+				pattern: pat,
+				idx:     idx,
+			})
+		}
+	}
+	return pr
+}
+
+func (pr *processRun) firstMatch(procLower string) int {
+	if procLower == "" {
+		return len(pr.rules)
+	}
+	bestIdx := len(pr.rules)
+	if len(pr.exact) > 0 {
+		if idx, ok := pr.exact[procLower]; ok && idx < bestIdx {
+			bestIdx = idx
+			if bestIdx == 0 {
+				return 0
+			}
+		}
+	}
+	for _, w := range pr.wildcards {
+		if w.idx >= bestIdx {
+			break
+		}
+		var matched bool
+		switch w.kind {
+		case pwPrefix:
+			matched = strings.HasPrefix(procLower, w.pattern)
+		case pwSuffix:
+			matched = strings.HasSuffix(procLower, w.pattern)
+		case pwContains:
+			matched = strings.Contains(procLower, w.pattern)
+		default:
+			matched = wildcard.Match(w.pattern, procLower)
+		}
+		if matched {
+			bestIdx = w.idx
+			break
+		}
+	}
+	return bestIdx
+}
+
+// Compile compiles contiguous side-effect-free domain or process-name rules into
+// indexed lookup runs while strictly preserving original rule evaluation order and semantics.
 func Compile(rules []C.Rule) *Plan {
 	if len(rules) == 0 {
 		return &Plan{}
@@ -63,6 +189,39 @@ func Compile(rules []C.Rule) *Plan {
 	steps := make([]step, 0, len(rules))
 	i := 0
 	for i < len(rules) {
+		if isCompilableProcessRule(rules[i]) {
+			runStart := i
+			seenExact := make(map[string]struct{})
+			for i < len(rules) && isCompilableProcessRule(rules[i]) {
+				r := rules[i]
+				payload := strings.ToLower(r.Payload())
+				if r.RuleType() == C.ProcessName {
+					if _, ok := seenExact[payload]; ok {
+						break
+					}
+					seenExact[payload] = struct{}{}
+				} else if !strings.ContainsAny(payload, "*?") {
+					if _, ok := seenExact[payload]; ok {
+						break
+					}
+					seenExact[payload] = struct{}{}
+				}
+				i++
+			}
+			runRules := rules[runStart:i]
+			if len(runRules) < minCompiledRunLen {
+				for _, r := range runRules {
+					steps = append(steps, step{kind: stepRaw, raw: r})
+				}
+				continue
+			}
+			steps = append(steps, step{
+				kind: stepProcessRun,
+				prun: buildProcessRun(runRules),
+			})
+			continue
+		}
+
 		if !isCompilableDomainRule(rules[i]) {
 			steps = append(steps, step{kind: stepRaw, raw: rules[i]})
 			i++
@@ -228,6 +387,41 @@ func (p *Plan) matchWith(metadata *C.Metadata, helper C.RuleMatchHelper, accept 
 		if st.kind == stepRaw {
 			if matched, ada := st.raw.Match(metadata, helper); matched && (accept == nil || accept(st.raw, ada)) {
 				return st.raw, true
+			}
+			continue
+		}
+
+		if st.kind == stepProcessRun {
+			if helper.FindProcess != nil {
+				helper.FindProcess()
+			}
+			proc := metadata.ProcessLower()
+			if proc == "" {
+				continue
+			}
+			prun := st.prun
+			idx := prun.firstMatch(proc)
+			if idx >= len(prun.rules) {
+				continue
+			}
+			firstRule := prun.rules[idx]
+			if rw, ok := firstRule.(C.RuleWrapper); ok {
+				if !rw.IsDisabled() {
+					if ht, ok := firstRule.(ruleHitTracker); ok {
+						ht.Hit()
+					}
+					if accept == nil || accept(firstRule, firstRule.Adapter()) {
+						return firstRule, true
+					}
+				}
+			} else if accept == nil || accept(firstRule, firstRule.Adapter()) {
+				return firstRule, true
+			}
+			for j := idx + 1; j < len(prun.rules); j++ {
+				r := prun.rules[j]
+				if matched, ada := r.Match(metadata, helper); matched && (accept == nil || accept(r, ada)) {
+					return r, true
+				}
 			}
 			continue
 		}

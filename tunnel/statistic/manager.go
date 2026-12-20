@@ -197,13 +197,13 @@ func (m *Manager) notifyTrafficHealthy() {
 	if m == nil {
 		return
 	}
-	observer := getTrafficHealthyObserver()
-	if observer == nil {
-		return
-	}
 	nowNs := m.CoarseUnixNano()
 	prevNs := m.lastTrafficHealthyNs.Load()
 	if prevNs != 0 && nowNs-prevNs < int64(time.Second) {
+		return
+	}
+	observer := getTrafficHealthyObserver()
+	if observer == nil {
 		return
 	}
 	if m.lastTrafficHealthyNs.CompareAndSwap(prevNs, nowNs) {
@@ -227,25 +227,40 @@ func (m *Manager) Memory() uint64 {
 }
 
 func (m *Manager) Snapshot() *Snapshot {
+	return m.SnapshotSince(0, true)
+}
+
+func (m *Manager) SnapshotSince(sinceRecentSeq uint64, includeActive bool) *Snapshot {
 	var connections []*TrackerInfo
-	m.Range(func(c Tracker) bool {
-		connections = append(connections, c.Info())
-		return true
-	})
-	var recentClosed []*RecentClosedSnapshot
-	for _, item := range cloneRecentClosed() {
-		infoCopy := item.Info
-		recentClosed = append(recentClosed, &RecentClosedSnapshot{
-			TrackerInfo: &infoCopy,
-			ClosedAt:    item.ClosedAt.UnixMilli(),
+	if includeActive {
+		if active := m.ActiveCount(); active > 0 {
+			connections = make([]*TrackerInfo, 0, active)
+		}
+		m.Range(func(c Tracker) bool {
+			connections = append(connections, c.Info())
+			return true
 		})
 	}
+	items, headSeq := cloneRecentClosedSince(sinceRecentSeq)
+	var recentClosed []*RecentClosedSnapshot
+	if len(items) > 0 {
+		recentClosed = make([]*RecentClosedSnapshot, 0, len(items))
+		for _, item := range items {
+			infoCopy := item.Info
+			recentClosed = append(recentClosed, &RecentClosedSnapshot{
+				TrackerInfo: &infoCopy,
+				ClosedAt:    item.ClosedAt.UnixMilli(),
+				Seq:         item.Seq,
+			})
+		}
+	}
 	return &Snapshot{
-		UploadTotal:   m.uploadTotal.Load(),
-		DownloadTotal: m.downloadTotal.Load(),
-		Connections:   connections,
-		Memory:        m.memory.Load(),
-		RecentClosed:  recentClosed,
+		UploadTotal:     m.uploadTotal.Load(),
+		DownloadTotal:   m.downloadTotal.Load(),
+		Connections:     connections,
+		RecentClosed:    recentClosed,
+		RecentClosedSeq: headSeq,
+		Memory:          m.memory.Load(),
 	}
 }
 
@@ -292,15 +307,17 @@ func (m *Manager) handle() {
 }
 
 type Snapshot struct {
-	DownloadTotal int64                    `json:"downloadTotal"`
-	UploadTotal   int64                    `json:"uploadTotal"`
-	Connections   []*TrackerInfo           `json:"connections"`
-	RecentClosed  []*RecentClosedSnapshot  `json:"recentClosed,omitempty"`
-	Memory        uint64                   `json:"memory"`
+	DownloadTotal   int64                   `json:"downloadTotal"`
+	UploadTotal     int64                   `json:"uploadTotal"`
+	Connections     []*TrackerInfo          `json:"connections"`
+	RecentClosed    []*RecentClosedSnapshot `json:"recentClosed,omitempty"`
+	RecentClosedSeq uint64                  `json:"recentClosedSeq,omitempty"`
+	Memory          uint64                  `json:"memory"`
 }
 
 // RecentClosedSnapshot is a closed REJECT-family connection for clients that poll slower than connection lifetime.
 type RecentClosedSnapshot struct {
 	*TrackerInfo
-	ClosedAt int64 `json:"closedAt"`
+	ClosedAt int64  `json:"closedAt"`
+	Seq      uint64 `json:"seq,omitempty"`
 }
