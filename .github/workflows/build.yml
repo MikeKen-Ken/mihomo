@@ -6,7 +6,10 @@ on:
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: true
-  
+
+permissions:
+  contents: read
+
 env:
   REGISTRY: docker.io
 jobs:
@@ -124,7 +127,8 @@ jobs:
           version.txt
 
   Upload-Prerelease:
-    permissions: write-all
+    permissions:
+      contents: write
     if: ${{ github.ref_type == 'branch' && !startsWith(github.event_name, 'pull_request') }}
     needs: [build]
     runs-on: ubuntu-latest
@@ -144,11 +148,26 @@ jobs:
       shell: bash
 
     - name: Delete current release assets
-      uses: 8Mi-Tech/delete-release-assets-action@main
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        tag: Prerelease-Alpha
-        deleteOnlyFromDrafts: false
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        if ! gh release view Prerelease-Alpha --repo "$GH_REPO" >/dev/null 2>&1; then
+          echo "Release Prerelease-Alpha does not exist yet; skipping asset cleanup."
+          exit 0
+        fi
+        assets="$(gh release view Prerelease-Alpha --repo "$GH_REPO" --json assets --jq '.assets[].name')"
+        if [ -z "$assets" ]; then
+          echo "No existing assets on Prerelease-Alpha."
+          exit 0
+        fi
+        while IFS= read -r asset; do
+          [ -n "$asset" ] || continue
+          echo "Deleting asset: $asset"
+          gh release delete-asset Prerelease-Alpha "$asset" --repo "$GH_REPO" --yes
+        done <<< "$assets"
     - name: Tag Repo
       uses: richardsimko/update-tag@v1
       with:
