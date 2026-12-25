@@ -128,6 +128,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
+	geodata.ClearAllGeoCache()
 	runtime.GC()
 	tunnel.OnRunning()
 	updateUpdater(cfg)
@@ -160,6 +161,7 @@ func ApplyRulesOnly(cfg *config.Config) {
 	}
 	updateRules(cfg.Rules, cfg.SubRules, merged)
 	closeReplacedProviders(existing, merged)
+	geodata.ClearGeoSiteRawListCache()
 	if cfg.DNS != nil && makeDNSStateKey(cfg.DNS, cfg.General.IPv6) != lastDNSStateKey {
 		prevStatus := tunnel.Status()
 		tunnel.OnSuspend()

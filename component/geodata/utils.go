@@ -192,6 +192,10 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	return matcher, nil
 }
 
+func ClearGeoSiteRawListCache() {
+	loadGeoSiteMatcherListSF.Reset()
+}
+
 func ClearGeoSiteCache() {
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
@@ -199,4 +203,9 @@ func ClearGeoSiteCache() {
 
 func ClearGeoIPCache() {
 	loadGeoIPMatcherSF.Reset()
+}
+
+func ClearAllGeoCache() {
+	ClearGeoSiteCache()
+	ClearGeoIPCache()
 }

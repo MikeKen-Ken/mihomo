@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/geodata"
+	_ "github.com/metacubex/mihomo/component/geodata/memconservative"
 	_ "github.com/metacubex/mihomo/component/geodata/standard"
 	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/resource"
@@ -107,7 +108,13 @@ func UpdateASN() (err error) {
 }
 
 func UpdateGeoIp() (err error) {
-	geoLoader, err := geodata.GetGeoDataLoader("standard")
+	geoLoader, err := geodata.GetGeoDataLoader("memconservative")
+	if err != nil {
+		geoLoader, err = geodata.GetGeoDataLoader("standard")
+		if err != nil {
+			return err
+		}
+	}
 
 	vehicle := resource.NewHTTPVehicle(geodata.GeoIpUrl(), C.Path.GeoIP(), "", nil, defaultHttpTimeout, 0)
 	var oldHash utils.HashType
@@ -137,7 +144,13 @@ func UpdateGeoIp() (err error) {
 }
 
 func UpdateGeoSite() (err error) {
-	geoLoader, err := geodata.GetGeoDataLoader("standard")
+	geoLoader, err := geodata.GetGeoDataLoader("memconservative")
+	if err != nil {
+		geoLoader, err = geodata.GetGeoDataLoader("standard")
+		if err != nil {
+			return err
+		}
+	}
 
 	vehicle := resource.NewHTTPVehicle(geodata.GeoSiteUrl(), C.Path.GeoSite(), "", nil, defaultHttpTimeout, 0)
 	var oldHash utils.HashType

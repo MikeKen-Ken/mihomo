@@ -235,10 +235,10 @@ func ResolveECH(ctx context.Context, host string) ([]byte, error) {
 
 func ClearCache() {
 	if DefaultResolver != nil {
-		go DefaultResolver.ClearCache()
+		DefaultResolver.ClearCache()
 	}
 	if SystemResolver != nil {
-		go SystemResolver.ClearCache()
+		SystemResolver.ClearCache()
 	}
 }
 

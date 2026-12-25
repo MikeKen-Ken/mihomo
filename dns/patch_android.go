@@ -3,10 +3,13 @@
 package dns
 
 import (
+	"io"
+	"sync/atomic"
+
 	"github.com/metacubex/mihomo/component/resolver"
 )
 
-var systemResolver []dnsClient
+var systemResolver atomic.Pointer[[]dnsClient]
 
 func FlushCacheWithDefaultResolver() {
 	resolver.ClearCache()
@@ -14,24 +17,46 @@ func FlushCacheWithDefaultResolver() {
 }
 
 func UpdateSystemDNS(addr []string) {
-	if len(addr) == 0 {
-		systemResolver = nil
+	var next []dnsClient
+	if len(addr) > 0 {
+		ns := make([]NameServer, 0, len(addr))
+		for _, d := range addr {
+			ns = append(ns, NameServer{Addr: d})
+		}
+		next = transform(ns, nil)
 	}
 
-	ns := make([]NameServer, 0, len(addr))
-	for _, d := range addr {
-		ns = append(ns, NameServer{Addr: d})
+	old := systemResolver.Swap(&next)
+	if old == nil {
+		return
 	}
-
-	systemResolver = transform(ns, nil)
+	for _, r := range *old {
+		if r == nil {
+			continue
+		}
+		if closer, ok := r.(io.Closer); ok {
+			_ = closer.Close()
+		} else {
+			r.ResetConnection()
+		}
+	}
 }
 
 func (c *systemClient) getDnsClients() ([]dnsClient, error) {
-	return systemResolver, nil
+	if ptr := systemResolver.Load(); ptr != nil {
+		return *ptr, nil
+	}
+	return nil, nil
 }
 
 func (c *systemClient) ResetConnection() {
-	for _, r := range systemResolver {
-		r.ResetConnection()
+	ptr := systemResolver.Load()
+	if ptr == nil {
+		return
+	}
+	for _, r := range *ptr {
+		if r != nil {
+			r.ResetConnection()
+		}
 	}
 }
