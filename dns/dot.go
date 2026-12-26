@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -41,7 +42,12 @@ func (t *dnsOverTLS) Address() string {
 	return fmt.Sprintf("tls://%s", net.JoinHostPort(t.host, t.port))
 }
 
+var errDoTClientClosed = errors.New("dns over TLS client closed")
+
 func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	if t.closed.Load() {
+		return nil, errDoTClientClosed
+	}
 	// miekg/dns ExchangeContext doesn't respond to context cancel.
 	// this is a workaround
 	type result struct {
@@ -55,6 +61,10 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 		var err error
 		defer func() { ch <- result{msg, err} }()
 		for { // retry loop; only retry when reusing old conn
+			if t.closed.Load() {
+				err = errDoTClientClosed
+				return
+			}
 			err = ctx.Err() // check context first
 			if err != nil {
 				return
@@ -72,6 +82,10 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 			}
 
 			if conn == nil {
+				if t.closed.Load() {
+					err = errDoTClientClosed
+					return
+				}
 				conn, err = t.dialContext(ctx)
 				if err != nil {
 					return
@@ -146,9 +160,16 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 }
 
 func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
+	if t.closed.Load() {
+		return nil, errDoTClientClosed
+	}
 	conn, err := t.dialer.DialContext(ctx, "tcp", net.JoinHostPort(t.host, t.port))
 	if err != nil {
 		return nil, err
+	}
+	if t.closed.Load() {
+		_ = conn.Close()
+		return nil, errDoTClientClosed
 	}
 
 	tlsConfig, err := ca.GetTLSConfig(ca.Option{

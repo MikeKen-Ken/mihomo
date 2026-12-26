@@ -309,14 +309,14 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	}
 	lastDNSStateKey = dnsStateKey
 
-	oldResolver := resolver.DefaultResolver
+	oldResolver := resolver.GetDefaultResolver()
 
 	if !c.Enable {
-		resolver.DefaultResolver = nil
+		resolver.SetDefaultResolver(nil)
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
-		resolver.ProxyServerHostResolver = nil
-		resolver.DirectHostResolver = nil
+		resolver.SetProxyServerHostResolver(nil)
+		resolver.SetDirectHostResolver(nil)
 		dns.ReCreateServer("", nil)
 		closeResolver(oldResolver)
 		return
@@ -360,21 +360,21 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 
 	s := dns.NewService(r, m)
 
-	resolver.DefaultResolver = r
+	resolver.SetDefaultResolver(r)
 	resolver.DefaultHostMapper = m
 	resolver.DefaultService = s
 	resolver.UseSystemHosts = c.UseSystemHosts
 
 	if r.ProxyResolver.Invalid() {
-		resolver.ProxyServerHostResolver = r.ProxyResolver
+		resolver.SetProxyServerHostResolver(r.ProxyResolver)
 	} else {
-		resolver.ProxyServerHostResolver = r.Resolver
+		resolver.SetProxyServerHostResolver(r.Resolver)
 	}
 
 	if r.DirectResolver.Invalid() {
-		resolver.DirectHostResolver = r.DirectResolver
+		resolver.SetDirectHostResolver(r.DirectResolver)
 	} else {
-		resolver.DirectHostResolver = r.Resolver
+		resolver.SetDirectHostResolver(r.Resolver)
 	}
 
 	dns.ReCreateServer(c.Listen, s)

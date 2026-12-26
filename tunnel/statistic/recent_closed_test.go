@@ -42,14 +42,22 @@ func TestRecentClosedDedupeIndexOverflowAndLazyPrune(t *testing.T) {
 	id1, id2, id3 := testUUID(1), testUUID(2), testUUID(3)
 	recordRecentClosedIfNeeded(mkInfo(id1, "a.example.com"))
 	recordRecentClosedIfNeeded(mkInfo(id2, "b.example.com"))
-	recordRecentClosedIfNeeded(mkInfo(id3, "a.example.com")) // dedupe updates in place with new Seq
+	recordRecentClosedIfNeeded(mkInfo(id3, "a.example.com")) // dedupe moves refreshed entry to tail with new Seq
 
 	items, head := cloneRecentClosedSince(0)
 	if len(items) != 2 || head != 3 {
 		t.Fatalf("got len=%d head=%d, want 2/3", len(items), head)
 	}
-	if items[0].Info.UUID != id3 || items[0].Seq != 3 {
-		t.Fatalf("deduped entry got uuid=%s seq=%d, want %s/3", items[0].Info.UUID, items[0].Seq, id3)
+	if items[0].Info.UUID != id2 || items[1].Info.UUID != id3 || items[1].Seq != 3 {
+		t.Fatalf("deduped entry order mismatch: items[0]=%s/%d items[1]=%s/%d, want id2 then id3/3",
+			items[0].Info.UUID, items[0].Seq, items[1].Info.UUID, items[1].Seq)
+	}
+	recentClosed.mu.Lock()
+	idxB, okB := recentClosed.dedupeIndex["b.example.com|Domain|b.example.com|b.example.com"]
+	idxA, okA := recentClosed.dedupeIndex["a.example.com|Domain|a.example.com|a.example.com"]
+	recentClosed.mu.Unlock()
+	if !okB || idxB != 0 || !okA || idxA != 1 {
+		t.Fatalf("dedupeIndex mismatch after move-to-tail: b=(%v,%d) a=(%v,%d)", okB, idxB, okA, idxA)
 	}
 	since, head2 := cloneRecentClosedSince(2)
 	if head2 != 3 || len(since) != 1 || since[0].Info.UUID != id3 {

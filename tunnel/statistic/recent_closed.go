@@ -98,10 +98,20 @@ func recordRecentClosedIfNeeded(info *TrackerInfo) {
 	item.Seq = recentClosed.seq
 	if hasKey {
 		if idx, ok := recentClosed.dedupeIndex[key]; ok && idx >= 0 && idx < len(recentClosed.entries) && recentClosed.entries[idx].dedupeKey == key {
-			recentClosed.entries[idx] = item
-			if recentClosed.oldestClosedAt.IsZero() || item.ClosedAt.Before(recentClosed.oldestClosedAt) {
-				recentClosed.oldestClosedAt = item.ClosedAt
+			// Move refreshed entry to tail so eviction order and oldestClosedAt stay monotonic.
+			lastIdx := len(recentClosed.entries) - 1
+			if idx < lastIdx {
+				copy(recentClosed.entries[idx:], recentClosed.entries[idx+1:])
+				recentClosed.entries[lastIdx] = item
+				for i := idx; i <= lastIdx; i++ {
+					if dk := recentClosed.entries[i].dedupeKey; dk != "" {
+						recentClosed.dedupeIndex[dk] = i
+					}
+				}
+			} else {
+				recentClosed.entries[lastIdx] = item
 			}
+			recentClosed.oldestClosedAt = recentClosed.entries[0].ClosedAt
 			return
 		}
 	}

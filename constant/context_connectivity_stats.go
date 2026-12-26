@@ -12,33 +12,40 @@ import (
 // recovery while keeping live health checks and failover active.
 const RouteSettlingStatsGrace = 5 * time.Second
 
-var routeSettlingUntilNano atomic.Int64
+var (
+	routeSettlingEpoch     = time.Now()
+	routeSettlingUntilMono atomic.Int64 // nanoseconds since routeSettlingEpoch; 0 means inactive
+)
 
 // ArmConnectivityStatsSettlingWindow extends the symmetric stats-settling
-// window up to now + duration without accumulating across repeated events.
+// window up to now + duration using a monotonic clock offset so NTP jumps
+// cannot stretch or prematurely clear the grace window.
 func ArmConnectivityStatsSettlingWindow(duration time.Duration) {
 	if duration <= 0 {
 		return
 	}
-	target := time.Now().Add(duration).UnixNano()
+	target := int64(time.Since(routeSettlingEpoch) + duration)
+	if target <= 0 {
+		target = 1
+	}
 	for {
-		current := routeSettlingUntilNano.Load()
+		current := routeSettlingUntilMono.Load()
 		if target <= current {
 			return
 		}
-		if routeSettlingUntilNano.CompareAndSwap(current, target) {
+		if routeSettlingUntilMono.CompareAndSwap(current, target) {
 			return
 		}
 	}
 }
 
 func IsConnectivityStatsSettling() bool {
-	until := routeSettlingUntilNano.Load()
-	return until > 0 && time.Now().UnixNano() < until
+	until := routeSettlingUntilMono.Load()
+	return until > 0 && int64(time.Since(routeSettlingEpoch)) < until
 }
 
 func ClearConnectivityStatsSettlingWindow() {
-	routeSettlingUntilNano.Store(0)
+	routeSettlingUntilMono.Store(0)
 }
 
 type deferredConnectivityStatsKey struct{}
@@ -114,7 +121,7 @@ func SetConnectivitySamplesRecorder(fn func([]ConnectivitySample)) {
 }
 
 func CommitConnectivitySamples(samples []ConnectivitySample) {
-	if len(samples) == 0 {
+	if len(samples) == 0 || IsConnectivityStatsSettling() {
 		return
 	}
 	ptr := connectivitySamplesRecorder.Load()

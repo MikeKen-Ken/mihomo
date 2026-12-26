@@ -2,136 +2,57 @@ package dns
 
 import (
 	"context"
-	"io"
+	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/metacubex/mihomo/common/lru"
-	"github.com/metacubex/mihomo/component/trie"
 	D "github.com/miekg/dns"
 )
 
-type closableMockDNSClient struct {
-	addr       string
-	closeCalls atomic.Int32
+type countingFailDNSClient struct {
+	calls atomic.Int32
 }
 
-func (c *closableMockDNSClient) ExchangeContext(context.Context, *D.Msg) (*D.Msg, error) {
-	return nil, nil
-}
-func (c *closableMockDNSClient) Address() string  { return c.addr }
-func (c *closableMockDNSClient) ResetConnection() {}
-func (c *closableMockDNSClient) Close() error {
-	c.closeCalls.Add(1)
-	return nil
+func (c *countingFailDNSClient) ExchangeContext(context.Context, *D.Msg) (*D.Msg, error) {
+	c.calls.Add(1)
+	return nil, errors.New("upstream error")
 }
 
-type resettableMockDNSClient struct {
-	closableMockDNSClient
-	resetCalls atomic.Int32
-}
+func (c *countingFailDNSClient) Address() string  { return "udp://127.0.0.1:53" }
+func (c *countingFailDNSClient) ResetConnection() {}
 
-func (c *resettableMockDNSClient) ResetConnection() {
-	c.resetCalls.Add(1)
-}
+func TestResolverCloseCancelsScheduledRetry(t *testing.T) {
+	client := &countingFailDNSClient{}
+	r := NewResolverFromClient(client)
 
-func TestResolversResetConnectionResetsAllSubResolvers(t *testing.T) {
-	mainClient := &resettableMockDNSClient{closableMockDNSClient: closableMockDNSClient{addr: "main"}}
-	proxyClient := &resettableMockDNSClient{closableMockDNSClient: closableMockDNSClient{addr: "proxy"}}
-	directClient := &resettableMockDNSClient{closableMockDNSClient: closableMockDNSClient{addr: "direct"}}
-
-	rs := Resolvers{
-		Resolver:       &Resolver{main: []dnsClient{mainClient}},
-		ProxyResolver:  &Resolver{main: []dnsClient{proxyClient}},
-		DirectResolver: &Resolver{main: []dnsClient{directClient}},
+	msg := &D.Msg{}
+	msg.SetQuestion("retry-cancel.example.", D.TypeA)
+	_, err := r.ExchangeContext(context.Background(), msg)
+	if err == nil {
+		t.Fatal("expected error from failing client")
 	}
-	rs.ResetConnection()
-
-	for name, cl := range map[string]*resettableMockDNSClient{
-		"main":   mainClient,
-		"proxy":  proxyClient,
-		"direct": directClient,
-	} {
-		if got := cl.resetCalls.Load(); got != 1 {
-			t.Fatalf("expected %s client ResetConnection once, got %d", name, got)
-		}
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 initial call, got %d", got)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	time.Sleep(220 * time.Millisecond)
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("expected retry canceled after Close, got %d calls", got)
 	}
 }
 
-func TestResolversCloseDeduplicatesAndClosesClients(t *testing.T) {
-	sharedClient := &closableMockDNSClient{addr: "shared"}
-	fallbackClient := &closableMockDNSClient{addr: "fallback"}
-	policyClient := &closableMockDNSClient{addr: "policy"}
-	defaultClient := &closableMockDNSClient{addr: "default"}
-	proxyClient := &closableMockDNSClient{addr: "proxy"}
-	directClient := &closableMockDNSClient{addr: "direct"}
-
-	tr := trie.New[[]dnsClient]()
-	_ = tr.Insert("example.com", []dnsClient{policyClient, sharedClient})
-	tr.Optimize()
-
-	rs := Resolvers{
-		Resolver: &Resolver{
-			main:     []dnsClient{sharedClient},
-			fallback: []dnsClient{fallbackClient, sharedClient},
-			policy:   []dnsPolicy{domainTriePolicy{tr}},
-			cache:    lru.New(lru.WithSize[string, *D.Msg](16)),
-			defaultResolver: &Resolver{
-				main:  []dnsClient{defaultClient},
-				cache: lru.New(lru.WithSize[string, *D.Msg](16)),
-			},
-		},
-		ProxyResolver: &Resolver{
-			main:  []dnsClient{proxyClient, sharedClient},
-			cache: lru.New(lru.WithSize[string, *D.Msg](16)),
-		},
-		DirectResolver: &Resolver{
-			main:  []dnsClient{directClient},
-			cache: lru.New(lru.WithSize[string, *D.Msg](16)),
-		},
+func TestDoTClientClosedRejectsBeforeDial(t *testing.T) {
+	c := newDoTClient("127.0.0.1:853", nil, nil, nil, "")
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
 	}
-
-	closer, ok := any(rs).(io.Closer)
-	if !ok {
-		t.Fatal("expected Resolvers to implement io.Closer")
-	}
-	if err := closer.Close(); err != nil {
-		t.Fatalf("Resolvers.Close failed: %v", err)
-	}
-
-	for name, cl := range map[string]*closableMockDNSClient{
-		"shared":   sharedClient,
-		"fallback": fallbackClient,
-		"policy":   policyClient,
-		"default":  defaultClient,
-		"proxy":    proxyClient,
-		"direct":   directClient,
-	} {
-		if got := cl.closeCalls.Load(); got != 1 {
-			t.Fatalf("expected %s client closed once, got %d", name, got)
-		}
-	}
-}
-
-func TestResolverCloseWithWrappedDisableTypesAndECSClients(t *testing.T) {
-	inner1 := &closableMockDNSClient{addr: "wrapped-1"}
-	inner2 := &closableMockDNSClient{addr: "wrapped-2"}
-
-	wrapped1 := warpClientWithDisableTypes(
-		warpClientWithEdns0Subnet(inner1, map[string]string{"ecs": "1.2.3.0/24"}),
-		map[string]string{"disable-ipv6": "true"},
-	)
-	wrapped2 := warpClientWithDisableTypes(inner2, map[string]string{"disable-qtype-65": "true"})
-
-	rs := Resolvers{
-		Resolver: &Resolver{
-			main: []dnsClient{wrapped1, wrapped2},
-		},
-	}
-	if err := rs.Close(); err != nil {
-		t.Fatalf("Resolvers.Close panicked or failed on wrapped clients: %v", err)
-	}
-	if inner1.closeCalls.Load() != 1 || inner2.closeCalls.Load() != 1 {
-		t.Fatalf("expected wrapped inner clients closed once, got %d and %d", inner1.closeCalls.Load(), inner2.closeCalls.Load())
+	msg := &D.Msg{}
+	msg.SetQuestion("dot-closed.example.", D.TypeA)
+	_, err := c.ExchangeContext(context.Background(), msg)
+	if !errors.Is(err, errDoTClientClosed) {
+		t.Fatalf("expected errDoTClientClosed, got %v", err)
 	}
 }

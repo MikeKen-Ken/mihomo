@@ -121,25 +121,25 @@ func TestUpdateProxiesAndRulesCloseReplacedProviders(t *testing.T) {
 }
 
 func TestUpdateDNSClosesPreviousResolver(t *testing.T) {
-	prevResolver := resolver.DefaultResolver
+	prevResolver := resolver.GetDefaultResolver()
 	prevHostMapper := resolver.DefaultHostMapper
 	prevService := resolver.DefaultService
-	prevProxyResolver := resolver.ProxyServerHostResolver
-	prevDirectResolver := resolver.DirectHostResolver
+	prevProxyResolver := resolver.GetProxyServerHostResolver()
+	prevDirectResolver := resolver.GetDirectHostResolver()
 	prevStateKey := lastDNSStateKey
 	t.Cleanup(func() {
-		resolver.DefaultResolver = prevResolver
+		resolver.SetDefaultResolver(prevResolver)
 		resolver.DefaultHostMapper = prevHostMapper
 		resolver.DefaultService = prevService
-		resolver.ProxyServerHostResolver = prevProxyResolver
-		resolver.DirectHostResolver = prevDirectResolver
+		resolver.SetProxyServerHostResolver(prevProxyResolver)
+		resolver.SetDirectHostResolver(prevDirectResolver)
 		lastDNSStateKey = prevStateKey
 	})
 
 	oldRes := dns.NewResolver(dns.Config{
 		Main: []dns.NameServer{{Net: "udp", Addr: "1.1.1.1:53"}},
 	})
-	resolver.DefaultResolver = oldRes
+	resolver.SetDefaultResolver(oldRes)
 	lastDNSStateKey = ""
 
 	updateDNS(&config.DNS{Enable: false}, false)

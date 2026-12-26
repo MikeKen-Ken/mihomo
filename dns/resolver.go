@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/netip"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -49,6 +51,9 @@ type Resolver struct {
 	cache                 dnsCache
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
+	closed                atomic.Bool
+	closeOnce             sync.Once
+	closeCh               chan struct{}
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -260,6 +265,9 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	}
 
 	scheduleRetry := func(attempt int) {
+		if r.closed.Load() {
+			return
+		}
 		delay := 150 * time.Millisecond
 		if attempt == 0 {
 			delay = 50 * time.Millisecond
@@ -267,7 +275,18 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		go func() {
 			timer := time.NewTimer(delay)
 			defer timer.Stop()
-			<-timer.C
+			if r.closeCh != nil {
+				select {
+				case <-r.closeCh:
+					return
+				case <-timer.C:
+				}
+			} else {
+				<-timer.C
+			}
+			if r.closed.Load() {
+				return
+			}
 			r.group.DoChan(q.String(), fn)
 		}()
 	}
@@ -549,10 +568,18 @@ func (rs Resolvers) ResetConnection() {
 	rs.DirectResolver.ResetConnection()
 }
 
+func (r *Resolver) markClosed() {
+	r.closed.Store(true)
+	if r.closeCh != nil {
+		r.closeOnce.Do(func() { close(r.closeCh) })
+	}
+}
+
 func (r *Resolver) closeWithSeen(seen map[dnsClient]struct{}, errs *[]error) {
 	if r == nil {
 		return
 	}
+	r.markClosed()
 	r.group.Reset()
 	r.ClearCache()
 
@@ -610,9 +637,10 @@ func (rs Resolvers) Close() error {
 
 func NewResolverFromClient(client dnsClient) *Resolver {
 	return &Resolver{
-		ipv6:  true,
-		main:  []dnsClient{client},
-		cache: Config{}.newCache(),
+		ipv6:    true,
+		main:    []dnsClient{client},
+		cache:   Config{}.newCache(),
+		closeCh: make(chan struct{}),
 	}
 }
 
@@ -650,6 +678,7 @@ func NewResolver(config Config) (rs Resolvers) {
 		main:        cacheTransform(config.Default),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
+		closeCh:     make(chan struct{}),
 	}
 
 	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy) {
@@ -685,6 +714,7 @@ func NewResolver(config Config) (rs Resolvers) {
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 		policy:      makePolicy(config.Policy),
+		closeCh:     make(chan struct{}),
 	}
 	r.defaultResolver = defaultResolver
 	rs.Resolver = r
@@ -696,6 +726,7 @@ func NewResolver(config Config) (rs Resolvers) {
 			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 			policy:      makePolicy(config.ProxyServerPolicy),
+			closeCh:     make(chan struct{}),
 		}
 	}
 
@@ -705,6 +736,7 @@ func NewResolver(config Config) (rs Resolvers) {
 			main:        cacheTransform(config.DirectServer),
 			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
+			closeCh:     make(chan struct{}),
 		}
 		if config.DirectFollowPolicy {
 			rs.DirectResolver.policy = r.policy

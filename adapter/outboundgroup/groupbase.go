@@ -487,7 +487,13 @@ func (gb *GroupBase) scheduleCurrentProxyPreHealthCheck(proxy C.Proxy, testURL, 
 		if callbacks.onFailure != nil {
 			callbacks.onFailure()
 		}
-		if gb.allDeadSequence() == allDeadBefore {
+		// Must load failedTesting before allDeadSequence so a concurrent sweep's
+		// recordAllDead() happens-before its failedTesting.Store(false).
+		inProgress := gb.failedTesting.Load()
+		allDeadAfter := gb.allDeadSequence()
+		if inProgress {
+			log.Warnln("[App] %s skipped conclusive failure stats\tgroup=%s\tproxy=%s\treason=health check in progress", trigger, gb.Name(), proxy.Name())
+		} else if allDeadAfter == allDeadBefore {
 			recordConclusivePrecheck(trigger, proxy.Name(), 0, timeoutMs)
 		} else {
 			log.Warnln("[App] %s skipped conclusive failure stats\tgroup=%s\tproxy=%s\treason=all candidates failed", trigger, gb.Name(), proxy.Name())

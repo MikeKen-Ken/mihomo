@@ -259,3 +259,41 @@ func TestConclusivePrecheckSkippedSymmetricallyDuringSettlingWindow(t *testing.T
 		t.Fatalf("expected 1 precheck stat after settling cleared, got %d", got)
 	}
 }
+
+func TestPrecheckSkipsConclusiveFailureWhileConcurrentHealthCheckInProgress(t *testing.T) {
+	var samples atomic.Int32
+	previous := recordFailedTimesConnectivity
+	recordFailedTimesConnectivity = func(string, int, int) { samples.Add(1) }
+	t.Cleanup(func() { recordFailedTimesConnectivity = previous })
+
+	gb := NewGroupBase(GroupBaseOption{
+		Name:        "concurrent-health-check",
+		Type:        C.Fallback,
+		TestTimeout: 200,
+	})
+	gb.failedTesting.Store(true)
+	t.Cleanup(func() { gb.failedTesting.Store(false) })
+
+	var onFailureCalls atomic.Int32
+	gb.scheduleCurrentProxyPreHealthCheck(
+		&endpointPrecheckProxy{allFail: true},
+		"https://example.test/204",
+		"204",
+		"max-failed-times",
+		false,
+		proxyPrecheckCallbacks{
+			onFailure: func() {
+				onFailureCalls.Add(1)
+				// Simulate healthCheckCandidate returning (nil, false) immediately.
+				gb.healthCheckCandidate("https://example.test/204", "204")
+			},
+		},
+	)
+	waitPrecheckIdle(t, gb)
+	if onFailureCalls.Load() != 1 {
+		t.Fatalf("expected onFailure called once, got %d", onFailureCalls.Load())
+	}
+	if samples.Load() != 0 {
+		t.Fatalf("expected 0 conclusive failure stats while concurrent health check in progress, got %d", samples.Load())
+	}
+}

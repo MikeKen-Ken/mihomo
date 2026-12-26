@@ -42,3 +42,28 @@ func TestConnectivityStatsSettlingWindow(t *testing.T) {
 		t.Fatal("clear should immediately deactivate settling window")
 	}
 }
+
+func TestCommitConnectivitySamplesSuppressedDuringSettlingWindow(t *testing.T) {
+	var received []ConnectivitySample
+	SetConnectivitySamplesRecorder(func(batch []ConnectivitySample) {
+		received = append(received, batch...)
+	})
+	t.Cleanup(func() {
+		SetConnectivitySamplesRecorder(nil)
+		ClearConnectivityStatsSettlingWindow()
+	})
+
+	samples := []ConnectivitySample{{ProxyName: "node-a", Delay: 0, TimeoutMs: 2000}}
+
+	ArmConnectivityStatsSettlingWindow(2 * time.Second)
+	CommitConnectivitySamples(samples)
+	if len(received) != 0 {
+		t.Fatalf("expected 0 committed samples during settling window, got %d", len(received))
+	}
+
+	ClearConnectivityStatsSettlingWindow()
+	CommitConnectivitySamples(samples)
+	if len(received) != 1 || received[0].ProxyName != "node-a" {
+		t.Fatalf("expected 1 committed sample after clearing settling window, got %+v", received)
+	}
+}

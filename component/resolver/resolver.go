@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
@@ -15,17 +16,25 @@ import (
 )
 
 var (
-	// DefaultResolver aim to resolve ip
+	// DefaultResolver aim to resolve ip (deprecated for concurrent access; use GetDefaultResolver/SetDefaultResolver)
 	DefaultResolver Resolver
 
 	// ProxyServerHostResolver resolve ip for proxies server host, only nil when DefaultResolver is nil
+	// (deprecated for concurrent access; use GetProxyServerHostResolver/SetProxyServerHostResolver)
 	ProxyServerHostResolver Resolver
 
 	// DirectHostResolver resolve ip for direct outbound host, only nil when DefaultResolver is nil
+	// (deprecated for concurrent access; use GetDirectHostResolver/SetDirectHostResolver)
 	DirectHostResolver Resolver
 
 	// SystemResolver always using system dns, and was init in dns module
+	// (deprecated for concurrent access; use GetSystemResolver/SetSystemResolver)
 	SystemResolver Resolver
+
+	defaultResolverPtr         atomic.Pointer[Resolver]
+	proxyServerHostResolverPtr atomic.Pointer[Resolver]
+	directHostResolverPtr      atomic.Pointer[Resolver]
+	systemResolverPtr          atomic.Pointer[Resolver]
 
 	// DisableIPv6 means don't resolve ipv6 host
 	// default value is true
@@ -37,6 +46,32 @@ var (
 	// DefaultDNSTimeout defined the default dns request timeout
 	DefaultDNSTimeout = time.Second * 5
 )
+
+func loadResolverPtr(ptr *atomic.Pointer[Resolver]) Resolver {
+	p := ptr.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func storeResolverPtr(ptr *atomic.Pointer[Resolver], r Resolver) {
+	if r == nil {
+		ptr.Store(nil)
+		return
+	}
+	copyVal := r
+	ptr.Store(&copyVal)
+}
+
+func GetDefaultResolver() Resolver                 { return loadResolverPtr(&defaultResolverPtr) }
+func SetDefaultResolver(r Resolver)                { storeResolverPtr(&defaultResolverPtr, r) }
+func GetProxyServerHostResolver() Resolver         { return loadResolverPtr(&proxyServerHostResolverPtr) }
+func SetProxyServerHostResolver(r Resolver)        { storeResolverPtr(&proxyServerHostResolverPtr, r) }
+func GetDirectHostResolver() Resolver              { return loadResolverPtr(&directHostResolverPtr) }
+func SetDirectHostResolver(r Resolver)             { storeResolverPtr(&directHostResolverPtr, r) }
+func GetSystemResolver() Resolver                  { return loadResolverPtr(&systemResolverPtr) }
+func SetSystemResolver(r Resolver)                 { storeResolverPtr(&systemResolverPtr, r) }
 
 var (
 	ErrIPNotFound   = errors.New("couldn't find ip")
@@ -78,12 +113,12 @@ func LookupIPv4WithResolver(ctx context.Context, host string, r Resolver) ([]net
 		return r.LookupIPv4(ctx, host)
 	}
 
-	return SystemResolver.LookupIPv4(ctx, host)
+	return GetSystemResolver().LookupIPv4(ctx, host)
 }
 
 // LookupIPv4 with a host, return ipv4 list
 func LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
-	return LookupIPv4WithResolver(ctx, host, DefaultResolver)
+	return LookupIPv4WithResolver(ctx, host, GetDefaultResolver())
 }
 
 // ResolveIPv4WithResolver same as ResolveIPv4, but with a resolver
@@ -99,7 +134,7 @@ func ResolveIPv4WithResolver(ctx context.Context, host string, r Resolver) (neti
 
 // ResolveIPv4 with a host, return ipv4
 func ResolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
-	return ResolveIPv4WithResolver(ctx, host, DefaultResolver)
+	return ResolveIPv4WithResolver(ctx, host, GetDefaultResolver())
 }
 
 // LookupIPv6WithResolver same as LookupIPv6, but with a resolver
@@ -128,12 +163,12 @@ func LookupIPv6WithResolver(ctx context.Context, host string, r Resolver) ([]net
 		return r.LookupIPv6(ctx, host)
 	}
 
-	return SystemResolver.LookupIPv6(ctx, host)
+	return GetSystemResolver().LookupIPv6(ctx, host)
 }
 
 // LookupIPv6 with a host, return ipv6 list
 func LookupIPv6(ctx context.Context, host string) ([]netip.Addr, error) {
-	return LookupIPv6WithResolver(ctx, host, DefaultResolver)
+	return LookupIPv6WithResolver(ctx, host, GetDefaultResolver())
 }
 
 // ResolveIPv6WithResolver same as ResolveIPv6, but with a resolver
@@ -148,7 +183,7 @@ func ResolveIPv6WithResolver(ctx context.Context, host string, r Resolver) (neti
 }
 
 func ResolveIPv6(ctx context.Context, host string) (netip.Addr, error) {
-	return ResolveIPv6WithResolver(ctx, host, DefaultResolver)
+	return ResolveIPv6WithResolver(ctx, host, GetDefaultResolver())
 }
 
 // LookupIPWithResolver same as LookupIP, but with a resolver
@@ -174,12 +209,12 @@ func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip
 		return LookupIPv4WithResolver(ctx, host, r)
 	}
 
-	return SystemResolver.LookupIP(ctx, host)
+	return GetSystemResolver().LookupIP(ctx, host)
 }
 
 // LookupIP with a host, return ip
 func LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
-	return LookupIPWithResolver(ctx, host, DefaultResolver)
+	return LookupIPWithResolver(ctx, host, GetDefaultResolver())
 }
 
 // ResolveIPWithResolver same as ResolveIP, but with a resolver
@@ -199,7 +234,7 @@ func ResolveIPWithResolver(ctx context.Context, host string, r Resolver) (netip.
 
 // ResolveIP with a host, return ip and priority return TypeA
 func ResolveIP(ctx context.Context, host string) (netip.Addr, error) {
-	return ResolveIPWithResolver(ctx, host, DefaultResolver)
+	return ResolveIPWithResolver(ctx, host, GetDefaultResolver())
 }
 
 // ResolveIPPrefer6WithResolver same as ResolveIP, but with a resolver
@@ -219,35 +254,35 @@ func ResolveIPPrefer6WithResolver(ctx context.Context, host string, r Resolver) 
 
 // ResolveIPPrefer6 with a host, return ip and priority return TypeAAAA
 func ResolveIPPrefer6(ctx context.Context, host string) (netip.Addr, error) {
-	return ResolveIPPrefer6WithResolver(ctx, host, DefaultResolver)
+	return ResolveIPPrefer6WithResolver(ctx, host, GetDefaultResolver())
 }
 
 func ResolveECHWithResolver(ctx context.Context, host string, r Resolver) ([]byte, error) {
 	if r != nil && r.Invalid() {
 		return r.ResolveECH(ctx, host)
 	}
-	return SystemResolver.ResolveECH(ctx, host)
+	return GetSystemResolver().ResolveECH(ctx, host)
 }
 
 func ResolveECH(ctx context.Context, host string) ([]byte, error) {
-	return ResolveECHWithResolver(ctx, host, DefaultResolver)
+	return ResolveECHWithResolver(ctx, host, GetDefaultResolver())
 }
 
 func ClearCache() {
-	if DefaultResolver != nil {
-		DefaultResolver.ClearCache()
+	if r := GetDefaultResolver(); r != nil {
+		r.ClearCache()
 	}
-	if SystemResolver != nil {
-		SystemResolver.ClearCache()
+	if r := GetSystemResolver(); r != nil {
+		r.ClearCache()
 	}
 }
 
 func ResetConnection() {
-	if DefaultResolver != nil {
-		go DefaultResolver.ResetConnection()
+	if r := GetDefaultResolver(); r != nil {
+		go r.ResetConnection()
 	}
-	if SystemResolver != nil {
-		go SystemResolver.ResetConnection()
+	if r := GetSystemResolver(); r != nil {
+		go r.ResetConnection()
 	}
 }
 
