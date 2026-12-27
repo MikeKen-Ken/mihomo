@@ -54,10 +54,26 @@ jobs:
         check-latest: true
 
     - name: Set variables
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         VERSION="${GITHUB_REF_NAME,,}-$(git rev-parse --short HEAD)"
         VERSION="${VERSION//\//-}"
-        PackageVersion="$(curl -s "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" | jq -r '.tag_name' | sed 's/v//g' | awk -F '.' '{$NF = $NF + 1; print}' OFS='.').${VERSION/-/.}"
+        auth_args=()
+        if [ -n "${GITHUB_TOKEN:-}" ]; then
+          auth_args=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+        fi
+        latest_tag="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+          -H "Accept: application/vnd.github+json" \
+          "${auth_args[@]}" \
+          "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" \
+          | jq -r '.tag_name // empty' 2>/dev/null || true)"
+        if [[ "$latest_tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          PackageVersion="$(printf '%s' "${latest_tag#v}" | awk -F '.' '{$NF = $NF + 1; print}' OFS='.').${VERSION/-/.}"
+        else
+          echo "::warning::Failed to resolve upstream MetaCubeX/mihomo latest release tag (got '${latest_tag:-empty}'); falling back to local VERSION."
+          PackageVersion="0.0.0.${VERSION/-/.}"
+        fi
         if [ -n "${{ github.event.inputs.version }}" ]; then
           VERSION=${{ github.event.inputs.version }}
           PackageVersion="${VERSION#v}"
