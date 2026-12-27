@@ -9,29 +9,54 @@ import (
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 )
 
-const fakeIPFlushInterval = 200 * time.Millisecond
+const (
+	fakeIPFlushInterval = 200 * time.Millisecond
+	maxPendingFakeIPOps = 16384
+)
 
 type cachefileWriter struct {
 	cache *cachefile.FakeIpStore
 
 	flushMu sync.Mutex
 
-	mu       sync.Mutex
-	pending  []cachefile.FakeIpWriteOp
-	started  bool
-	stopped  bool
-	notifyCh chan struct{}
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	stopOnce sync.Once
+	mu         sync.Mutex
+	pending    []cachefile.FakeIpWriteOp
+	hostIdx    map[string]int
+	ipIdx      map[netip.Addr]int
+	droppedOps uint64
+	started    bool
+	stopped    bool
+	notifyCh   chan struct{}
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 func newCachefileWriter(cache *cachefile.FakeIpStore) *cachefileWriter {
 	return &cachefileWriter{
 		cache:    cache,
+		hostIdx:  make(map[string]int),
+		ipIdx:    make(map[netip.Addr]int),
 		notifyCh: make(chan struct{}, 1),
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
+	}
+}
+
+func (w *cachefileWriter) clearIndexesLocked() {
+	clear(w.hostIdx)
+	clear(w.ipIdx)
+}
+
+func (w *cachefileWriter) rebuildIndexesLocked() {
+	w.clearIndexesLocked()
+	for i, op := range w.pending {
+		switch op.Kind {
+		case cachefile.FakeIpOpPutHost, cachefile.FakeIpOpDeleteHost:
+			w.hostIdx[op.Host] = i
+		case cachefile.FakeIpOpPutIP, cachefile.FakeIpOpDeleteIP:
+			w.ipIdx[op.IP] = i
+		}
 	}
 }
 
@@ -41,7 +66,46 @@ func (w *cachefileWriter) enqueue(op cachefile.FakeIpWriteOp) {
 		w.mu.Unlock()
 		return
 	}
+	switch op.Kind {
+	case cachefile.FakeIpOpPutHost, cachefile.FakeIpOpDeleteHost:
+		if idx, ok := w.hostIdx[op.Host]; ok {
+			w.pending[idx] = op
+			w.mu.Unlock()
+			return
+		}
+	case cachefile.FakeIpOpPutIP, cachefile.FakeIpOpDeleteIP:
+		if idx, ok := w.ipIdx[op.IP]; ok {
+			w.pending[idx] = op
+			w.mu.Unlock()
+			return
+		}
+	}
+	if len(w.pending) >= maxPendingFakeIPOps {
+		// Evict the oldest half of pending ops while preserving any flush barrier.
+		// Keeps memory and Close() flush time strictly bounded under DNS floods.
+		drop := len(w.pending) / 2
+		keepStart := drop
+		for i := 0; i < drop; i++ {
+			if w.pending[i].Kind == cachefile.FakeIpOpFlush {
+				keepStart = i
+				break
+			}
+		}
+		if keepStart > 0 {
+			w.droppedOps += uint64(keepStart)
+			remaining := copy(w.pending, w.pending[keepStart:])
+			w.pending = w.pending[:remaining]
+			w.rebuildIndexesLocked()
+		}
+	}
+	idx := len(w.pending)
 	w.pending = append(w.pending, op)
+	switch op.Kind {
+	case cachefile.FakeIpOpPutHost, cachefile.FakeIpOpDeleteHost:
+		w.hostIdx[op.Host] = idx
+	case cachefile.FakeIpOpPutIP, cachefile.FakeIpOpDeleteIP:
+		w.ipIdx[op.IP] = idx
+	}
 	start := !w.started
 	if start {
 		w.started = true
@@ -60,6 +124,7 @@ func (w *cachefileWriter) enqueue(op cachefile.FakeIpWriteOp) {
 func (w *cachefileWriter) resetForFlush() {
 	w.mu.Lock()
 	w.pending = []cachefile.FakeIpWriteOp{{Kind: cachefile.FakeIpOpFlush}}
+	w.clearIndexesLocked()
 	w.mu.Unlock()
 }
 
@@ -74,6 +139,7 @@ func (w *cachefileWriter) flushSync() error {
 	}
 	ops := w.pending
 	w.pending = nil
+	w.clearIndexesLocked()
 	w.mu.Unlock()
 
 	return w.cache.ApplyBatch(ops)

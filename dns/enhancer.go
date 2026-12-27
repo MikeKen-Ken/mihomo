@@ -182,6 +182,25 @@ func (h *ResolverEnhancer) StoreFakePoolState() {
 	}
 }
 
+// Close flushes and stops background writers for any Fake-IP pools owned by this enhancer.
+func (h *ResolverEnhancer) Close() error {
+	if h == nil {
+		return nil
+	}
+	var errs []error
+	if h.fakeIPPool != nil {
+		if err := h.fakeIPPool.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if h.fakeIPPool6 != nil {
+		if err := h.fakeIPPool6.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 type EnhancerConfig struct {
 	IPv6          bool
 	EnhancedMode  C.DNSMode

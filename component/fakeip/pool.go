@@ -2,6 +2,7 @@ package fakeip
 
 import (
 	"errors"
+	"io"
 	"net/netip"
 	"strings"
 	"sync"
@@ -216,6 +217,20 @@ func (p *Pool) StoreState() {
 	if s != nil {
 		_ = s.FlushSync()
 	}
+}
+
+// Close flushes pending writes and stops any background writer held by the pool store.
+func (p *Pool) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.mux.Lock()
+	st := p.store
+	p.mux.Unlock()
+	if closer, ok := st.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 func (p *Pool) restoreState() {

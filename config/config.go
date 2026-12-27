@@ -1648,7 +1648,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 			dnsCfg.FakeIPPool = pool
 		}
 
-		if dnsCfg.FakeIPRange6.IsValid() {
+		if dnsCfg.FakeIPRange6.IsValid() && cfg.IPv6 && rawCfg.IPv6 {
 			pool6, err := fakeip.New(fakeip.Options{
 				IPNet:       dnsCfg.FakeIPRange6,
 				Size:        1000,

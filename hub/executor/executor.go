@@ -148,6 +148,11 @@ func ApplyRulesOnly(cfg *config.Config) {
 	for name, pv := range cfg.RuleProviders {
 		if prev, ok := existing[name]; ok {
 			merged[name] = prev
+			if !sameProvider(prev, pv) {
+				if closer, ok := any(pv).(io.Closer); ok {
+					_ = closer.Close()
+				}
+			}
 			continue
 		}
 		merged[name] = pv
@@ -174,6 +179,8 @@ func ApplyRulesOnly(cfg *config.Config) {
 			}
 		}()
 		updateDNS(cfg.DNS, cfg.General.IPv6)
+	} else if cfg.DNS != nil {
+		closeUnusedFakeIPPools(cfg.DNS)
 	}
 	log.Infoln("Rules updated without full config reload")
 }
@@ -310,6 +317,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	lastDNSStateKey = dnsStateKey
 
 	oldResolver := resolver.GetDefaultResolver()
+	oldHostMapper := resolver.DefaultHostMapper
 
 	if !c.Enable {
 		resolver.SetDefaultResolver(nil)
@@ -318,6 +326,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.SetProxyServerHostResolver(nil)
 		resolver.SetDirectHostResolver(nil)
 		dns.ReCreateServer("", nil)
+		closeHostMapper(oldHostMapper, nil)
 		closeResolver(oldResolver)
 		return
 	}
@@ -350,8 +359,8 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	})
 
 	// reuse cache of old host mapper
-	if old := resolver.DefaultHostMapper; old != nil {
-		m.PatchFrom(old.(*dns.ResolverEnhancer))
+	if oldHostMapper != nil {
+		m.PatchFrom(oldHostMapper.(*dns.ResolverEnhancer))
 	} else if dnsChanged {
 		if err := m.FlushFakeIP(); err != nil {
 			log.Warnln("[DNS] Failed to clear mappings after DNS re-enable: %s", err)
@@ -378,7 +387,42 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	}
 
 	dns.ReCreateServer(c.Listen, s)
+	closeHostMapper(oldHostMapper, m)
 	closeResolver(oldResolver)
+}
+
+func closeHostMapper(oldMapper, newMapper resolver.Enhancer) {
+	if oldMapper == nil {
+		return
+	}
+	if newMapper != nil {
+		tOld := reflect.TypeOf(oldMapper)
+		tNew := reflect.TypeOf(newMapper)
+		if tOld != nil && tNew != nil && tOld.Comparable() && tNew.Comparable() && any(oldMapper) == any(newMapper) {
+			return
+		}
+	}
+	if closer, ok := oldMapper.(io.Closer); ok {
+		_ = closer.Close()
+	}
+}
+
+func closeUnusedFakeIPPools(c *config.DNS) {
+	if c == nil {
+		return
+	}
+	if c.FakeIPPool != nil {
+		_ = c.FakeIPPool.Close()
+	}
+	if c.FakeIPPool6 != nil {
+		_ = c.FakeIPPool6.Close()
+	}
+}
+
+func sameProvider[T P.Provider](prev, cur T) bool {
+	tCur := reflect.TypeOf(cur)
+	tPrev := reflect.TypeOf(prev)
+	return tCur != nil && tPrev != nil && tCur.Comparable() && tPrev.Comparable() && any(cur) == any(prev)
 }
 
 func closeResolver(r resolver.Resolver) {
