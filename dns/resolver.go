@@ -471,24 +471,54 @@ func (r *Resolver) ClearCache() {
 	}
 }
 
-func (r *Resolver) ResetConnection() {
-	if r != nil {
-		// New queries must not join an in-flight request whose transport is
-		// being reset. Existing callers still receive the old call's result.
-		r.group.Reset()
-		for _, c := range r.main {
-			c.ResetConnection()
-		}
-		for _, c := range r.fallback {
-			c.ResetConnection()
-		}
-		if dr := r.defaultResolver; dr != nil {
-			dr.ResetConnection()
-		}
-		// Forget them again after: a lookup that started while the clients were being reset may be using
-		// a connection from before the change, and requests made after ResetConnection must not join it.
-		r.group.Reset()
+func (r *Resolver) resetWithSeen(seen map[dnsClient]struct{}) {
+	if r == nil {
+		return
 	}
+	if seen == nil {
+		seen = make(map[dnsClient]struct{})
+	}
+	// New queries must not join an in-flight request whose transport is
+	// being reset. Existing callers still receive the old call's result.
+	r.group.Reset()
+
+	resetClient := func(c dnsClient) {
+		if c == nil {
+			return
+		}
+		if t := reflect.TypeOf(c); t != nil && t.Comparable() {
+			if _, ok := seen[c]; ok {
+				return
+			}
+			seen[c] = struct{}{}
+		}
+		c.ResetConnection()
+	}
+
+	for _, c := range r.main {
+		resetClient(c)
+	}
+	for _, c := range r.fallback {
+		resetClient(c)
+	}
+	for _, p := range r.policy {
+		if p != nil {
+			p.forEachClient(resetClient)
+		}
+	}
+	if dr := r.defaultResolver; dr != nil {
+		dr.resetWithSeen(seen)
+	}
+	// Forget them again after: a lookup that started while the clients were being reset may be using
+	// a connection from before the change, and requests made after ResetConnection must not join it.
+	r.group.Reset()
+}
+
+func (r *Resolver) ResetConnection() {
+	if r == nil {
+		return
+	}
+	r.resetWithSeen(make(map[dnsClient]struct{}))
 }
 
 type NameServer struct {
@@ -563,9 +593,10 @@ func (rs Resolvers) ClearCache() {
 }
 
 func (rs Resolvers) ResetConnection() {
-	rs.Resolver.ResetConnection()
-	rs.ProxyResolver.ResetConnection()
-	rs.DirectResolver.ResetConnection()
+	seen := make(map[dnsClient]struct{})
+	rs.Resolver.resetWithSeen(seen)
+	rs.ProxyResolver.resetWithSeen(seen)
+	rs.DirectResolver.resetWithSeen(seen)
 }
 
 func (r *Resolver) markClosed() {
