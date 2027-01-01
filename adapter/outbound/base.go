@@ -391,6 +391,14 @@ func (p *autoCloseProxyAdapter) Close() error {
 }
 
 func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
+	// Only opt-in adapters need to preserve additional interfaces across the finalizer wrapper.
+	if custom, ok := adapter.(interface{ withAutoClose() ProxyAdapter }); ok {
+		return custom.withAutoClose()
+	}
+	return newAutoCloseProxyAdapter(adapter)
+}
+
+func newAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
 	proxy := &autoCloseProxyAdapter{
 		ProxyAdapter: adapter,
 	}

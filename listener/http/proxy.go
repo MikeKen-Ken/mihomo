@@ -2,9 +2,12 @@ package http
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -121,6 +124,12 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 				}
 				resp, err = client.Do(request)
 				if err != nil {
+					if runtime.GOOS == "android" && ctx.Err() == nil {
+						if ip, parseErr := netip.ParseAddr(request.URL.Hostname()); parseErr == nil && netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
+							// URL errors can contain credentials, paths and query parameters.
+							log.Warnln("[Tailnet] HTTP 502 forwarding failed (cause=%T)", errors.Unwrap(err))
+						}
+					}
 					resp = responseWith(request, http.StatusBadGateway)
 				}
 			}
