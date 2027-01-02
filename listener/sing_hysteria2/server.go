@@ -23,6 +23,7 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
 	"github.com/metacubex/mihomo/transport/tuic/common"
+	webrtcobfs "github.com/metacubex/mihomo/transport/webrtc-obfs"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httputil"
@@ -102,6 +103,7 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 	var salamanderPassword string
 	var geckoPassword string
 	var geckoMinPacketSize, geckoMaxPacketSize int
+	var webrtcSecret string
 	if len(config.Obfs) > 0 {
 		if config.ObfsPassword == "" {
 			return nil, errors.New("missing obfs password")
@@ -113,6 +115,8 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 			geckoPassword = config.ObfsPassword
 			geckoMinPacketSize = config.ObfsMinPacketSize
 			geckoMaxPacketSize = config.ObfsMaxPacketSize
+		case "webrtc":
+			webrtcSecret = webrtcobfs.DeriveSTUNSecret(config.ObfsPassword)
 		default:
 			return nil, fmt.Errorf("unknown obfs type: %s", config.Obfs)
 		}
@@ -259,12 +263,21 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 			log.Warnln("复用 UDP 地址失败: %s", err)
 		}
 
+		if webrtcSecret != "" {
+			ul = webrtcobfs.WrapServerPacketConnWithConfig(ul, webrtcobfs.ServerConfig{
+				Strict:      true,
+				STUNSecrets: []string{webrtcSecret},
+			})
+		}
+
+		if err := service.Start(ul); err != nil {
+			_ = ul.Close()
+			_ = sl.Close()
+			return nil, err
+		}
+
 		sl.udpListeners = append(sl.udpListeners, ul)
 		sl.services = append(sl.services, service)
-
-		go func() {
-			_ = service.Start(ul)
-		}()
 	}
 
 	return sl, nil

@@ -260,6 +260,14 @@ func BuildWebsocketHandshakeState(c *UConn) error {
 	if err := c.BuildHandshakeState(); err != nil {
 		return err
 	}
+	// Chrome sends ALPS, the settings of HTTP/2, only when it offers h2
+	c.Extensions = slices.DeleteFunc(c.Extensions, func(extension utls.TLSExtension) bool {
+		switch extension.(type) {
+		case *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
+			return true
+		}
+		return false
+	})
 	// Iterate over extensions and check for utls.ALPNExtension
 	hasALPNExtension := false
 	for _, extension := range c.Extensions {

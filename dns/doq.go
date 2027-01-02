@@ -31,6 +31,9 @@ const (
 	// an internal error and is incapable of pursuing the transaction or the
 	// connection.
 	QUICCodeInternalError = quic.ApplicationErrorCode(1)
+	// QUICCodeRequestCancelled signals that the DoQ implementation
+	// canceled an in-flight request stream (RFC 9250 DOQ_REQUEST_CANCELLED).
+	QUICCodeRequestCancelled = quic.StreamErrorCode(3)
 	// QUICKeepAlivePeriod is the value that we pass to *quic.Config and that
 	// controls the period with with keep-alive frames are being sent to the
 	// connection. We set it to 20s as it would be in the quic-go@v0.27.1 with
@@ -187,6 +190,8 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	if err != nil {
 		return nil, err
 	}
+
+	defer stream.CancelRead(QUICCodeRequestCancelled) // DOQ_REQUEST_CANCELLED, no-op once the response is fully read
 
 	stopCancel := context.AfterFunc(ctx, func() {
 		stream.CancelRead(quic.StreamErrorCode(QUICCodeNoError))
@@ -363,6 +368,9 @@ func (doq *dnsOverQUIC) openStream(ctx context.Context, conn *quic.Conn) (*quic.
 	stream, err := conn.OpenStreamSync(ctx)
 	if err == nil {
 		return stream, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
 	}
 
 	// We can get here if the old QUIC connection is not valid anymore.  We
